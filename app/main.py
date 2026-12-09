@@ -266,8 +266,11 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
         if g == "fraud_history":
             past, recent = int(round(f["p_past_frauds"])), int(round(f["p_recent_frauds"]))
             if up and past > 0:
+                if past == 1:
+                    return ("This outlet has 1 confirmed fraud on record"
+                            + (f", in the 90 days up to {known_up_to}." if recent else "."))
                 when = "all of them" if recent == past else f"{recent} of them"
-                return (f"This outlet has {past} confirmed fraud{'s' if past != 1 else ''} on record"
+                return (f"This outlet has {past} confirmed frauds on record"
                         + (f", {when} in the 90 days up to {known_up_to}." if recent else "."))
             if not up and past == 0:
                 return "This outlet has no confirmed fraud on record."

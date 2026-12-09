@@ -564,3 +564,4 @@ predictions.csv for all 2,252 test claims (exact). Fixed from its suggestions an
 - **422 messages:** malformed JSON no longer shows a character position as the field name; an empty body gets a
   clear message. The screen shows the field list once, with form labels.
 - 35 tests pass. frontend/dist was rebuilt.
+- Verifier round 2 (Steps 8-9): all PASS. Fixed its one new nit: a single fraud reads "1 confirmed fraud on record, in the 90 days up to 30 Jun 2026" (no "all of them").
