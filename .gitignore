@@ -1,0 +1,17 @@
+# Raw and cleaned client data must never be committed (policy §10)
+data/
+
+# Python
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+
+# Node (frontend/dist is NOT ignored - it is committed so the app runs with Python alone)
+node_modules/
+
+# Editors / OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db

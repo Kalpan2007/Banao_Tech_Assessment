@@ -1,0 +1,64 @@
+# DECISIONS.md
+
+A running log of what was tried, changed, thrown away, and why.
+
+---
+
+## 2026-12-09 — Step 0: project setup
+
+- **Python 3.11 venv** (`py -3.11 -m venv .venv`). Machine also has 3.14, but 3.11 is the safest target for
+  pinned wheels (lightgbm, scikit-learn) and matches the "Python 3.11+" rule.
+- **Pinned versions** in `requirements.txt`: pandas 2.2.3, numpy 2.1.3, scikit-learn 1.5.2, lightgbm 4.5.0,
+  joblib 1.4.2, matplotlib 3.9.2, fastapi 0.115.5, uvicorn 0.32.1, pytest 8.3.3, httpx 0.27.2.
+  `httpx` is added because FastAPI's `TestClient` needs it (not a new tool, part of the test stack).
+- **`.gitignore`**: `data/` (policy §10 — never publish data), `.venv/`, `node_modules/`, caches.
+  `frontend/dist` is deliberately NOT ignored: it gets committed so the app runs with Python alone.
+- **`frontend/`** is an empty placeholder (`.gitkeep`) — React/Vite comes in Step 9.
+- Cleaned data is saved as CSV, not parquet: parquet would need `pyarrow`, which is not in the fixed stack.
+
+## 2026-12-09 — Step 1: `src/clean.py`
+
+**Data file names.** The pack's files carry a random prefix (`56cf...-train.csv`). Rather than renaming client
+files, `clean.py` finds each file by its ending (`*train.csv`). Works with or without the prefix.
+
+**Re-submitted claim_ids (681 in train, 0 in test).**
+- Checked first: the two copies differ ONLY in `submitted_at` (re-sent 0–5 days later); the label never disagrees.
+- Decision: keep the **latest** copy (the one Kestrel actually decides on), add `resubmission_count`
+  (extra sends; 0 = sent once) and `first_submitted_at`.
+- Watch-out for later: a re-submission count is only known *after* the second send. When building features,
+  check this doesn't leak (it's fine at the time of the latest copy, which is what we keep).
+
+**Blank `is_fraud` (215 raw rows → 202 after de-dup).** Dropped — undecided cases can't teach the model.
+All blanks are CRM rows. Considered: treating them as 0 (rejected — that is exactly the legacy Zoho bug).
+
+**Legacy Zoho rows.** Zoho couldn't store blanks, so some legacy 0s are really "undecided". We can't tell which,
+so rows are **kept** and flagged `is_legacy = 1`. Legacy fraud rate 1.00% vs CRM 1.45% — consistent with some
+hidden undecided-as-0, but also with the post-May rise being all CRM. Considered dropping legacy rows
+(rejected — loses ~40% of the history and most of the "normal times" baseline). Revisit in evaluation.
+
+**Serials.** Three typed forms (`KH123…`, ` KH123…`, `KH-123…`) plus lowercase. Added `serial_clean`
+(strip, upper-case, remove `-`/spaces). Raw `product_serial` kept for traceability.
+
+**Timestamps (policy §9).** The UTC problem is about legacy *resolution events*, which are not in this export.
+Submission-hour histograms are flat for both sources, so no shift is visible in `submitted_at`; left as IST.
+7 legacy rows are dated 1–5 Oct 2025 — all are re-submissions whose first copy was in the Zoho era. Left as-is.
+
+**Joins.** Left joins with `validate="many_to_one"` + asserts on row count and no missing matches.
+All 380 partners and 21 SKUs matched; no rows gained or lost.
+
+**Verifier (Step 0/1):** 10/10 PASS. Follow-ups applied: `.gitkeep` in empty `app/ reports/ tests/`.
+
+**Result.** Clean train 11,146 rows (141 fraud, 1.27%); clean test 2,252 rows.
+Fraud before 1 May 2026: 1.08%; from 1 May 2026: 2.52%. "All genuine" accuracy baseline: 98.73%.
+Saved to `data/clean/train_clean.csv` and `data/clean/test_clean.csv` (gitignored).
+
+## 2026-12-09 — Housekeeping before Step 2
+
+- **Dependencies fully locked.** `requirements.txt` now holds the full `pip freeze` (38 packages): the 10 direct
+  stack packages first, then the indirect ones (pydantic, scipy, starlette, …). Why: the verifier noticed only
+  direct packages were pinned, so a future install could pull different sub-dependencies. Checked in a fresh venv.
+- **Baseline updated in CLAUDE.md** from ~98.8% to the measured **98.73%** ("everything is genuine" on clean train).
+- **`resubmission_count` is analysis-only, NOT a model feature.** Test (Jul–Sep 2026) has zero repeated claim_ids,
+  so the feature would be 0 for every test claim — the model could learn a pattern it can never use at
+  prediction time. It is also only known *after* a re-send, so at first submission it is always 0 (leakage risk).
+  It stays in the clean files for data-quality analysis only.
