@@ -140,3 +140,40 @@ force-pushing. Note: GitHub may keep the old commits reachable by direct SHA lin
 model). Model B has near-separation (1 fraud in 1,390 pre-May new-partner claims), so its estimates are unstable.
 The finding now rests on the within-period rates (0.07% vs 1.25% before May; 16.0% vs 0.16% after).
 `explore_tables.md` still shows model B, with an explicit "unstable, not quoted" warning.
+
+## 2026-12-09 — Step 3: `src/metrics.py`, `src/baselines.py`, `reports/baselines.md`
+
+**metrics.py (shared by every later step).** `evaluate(df, score_col)` → per month: rank by score, check the top 40;
+net Rs = fraud Rs caught − 380 × genuine held − 260 × checks; plus precision@40, recall (count and Rs), PR-AUC,
+ROC-AUC, accuracy next to the all-genuine accuracy, and a bootstrap 95% range for net Rs (claims resampled within
+each month, top 40 re-picked, 1,000 times, fixed seed). Choices:
+- **Score ≤ 0 = not flagged = never checked.** A rule that flags 12 claims uses 12 checks, and "all genuine" checks
+  nothing (net Rs 0, the "do nothing" reference). Charging 40 checks for a rule that flags fewer would just add a
+  fixed cost. So the formula uses `260 × checks` (≤ 40/month), not a hard-coded 40.
+- **Ties → earliest submitted first, then claim_id.** Rules give many tied scores. Arrival order is how a desk
+  works a queue, and it is deterministic. Considered: random tie-break (rejected, results would change run to run).
+- Unit-tested on hand-worked examples (`tests/test_metrics.py`), including a case where per-month top-k and
+  overall top-k pick different claims.
+
+**baselines.py.** Validation = labelled Apr–Jun 2026 (time-based), also reported for May–Jun alone.
+Rule (e) counts a partner's frauds from an **earlier calendar date** within 60 days (`tests/test_baselines.py`
+proves same-day and later labels are never used). It assumes labels are known instantly, which is optimistic,
+so I added (e30), a sensitivity with a 30-day investigation lag. Not in the brief, but it shows how much (e) depends on that assumption.
+Undecided (blank-label) claims are not in the clean data, so they are not in the queue (noted in the report).
+
+**Result (surprise).** Every rule loses money; doing nothing (Rs 0) is the bar. The strongest rule is (e):
+−Rs 3,318 on May–Jun (95% range −17,706 to +13,878), PR-AUC 0.388. Reason: post-May frauds are small (median
+Rs 1,416), so a check only pays if P(fraud) > 640 / (amount + 380), which is 34% for a Rs 1,500 claim.
+**Implication for the model:** rank by expected rupees (P × amount − cost), and allow fewer than 40 checks when the
+expected value is negative. Capacity is a maximum, not a target.
+
+**Verifier round 1 (Step 3): 5 PASS, 2 FAIL. Fixed:**
+- The monthly table had no April rows (it was built from the last window in the loop). Now built from the Apr–Jun window.
+- Wording: "checking claims can only lower accuracy" → "lowers accuracy unless more than half of the checks are fraud";
+  "(e30) clearly loses money" → stated per window with its range (May–Jun entirely below zero; Apr–Jun crosses
+  zero), and the 30-day lag is labelled an assumption.
+- Robustness: `pick_top_k` now works by row position (it was wrong with a duplicate index), with a regression test.
+  The report notes that the bootstrap holds scores fixed, which understates uncertainty for (e). The bootstrap tie-break is documented.
+- **Note for the model step:** probabilities are always > 0, so a raw probability score would always use all 40 checks.
+  The model's ranking score must be signed expected rupees (P × amount − (1−P) × 380 − 260), so ≤ 0 means "don't check".
+- Verifier round 2 (Step 3): 7/7 PASS.
