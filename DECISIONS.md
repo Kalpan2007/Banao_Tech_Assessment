@@ -597,3 +597,4 @@ limitations, data policy. memo.md placeholder added.
 - The full pipeline re-run gives byte-identical reports and predictions.csv. model.pkl differs only in
   `trained_on`, so it was restored to the committed copy.
 - 36 tests pass.
+- README verifier (lean, fresh clone, README only): 6/6 PASS; curl response identical to README; 0 partner IDs in files or history.
