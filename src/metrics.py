@@ -50,11 +50,12 @@ def pick_top_k(df: pd.DataFrame, score_col: str = "score", k: int = CHECKS_PER_M
     return mask
 
 
-def _net(caught_rs: float, held: int, checks: int) -> float:
-    return caught_rs - GOODWILL_RS * held - CHECK_COST_RS * checks
+def _net(caught_rs: float, held: int, checks: int, check_cost: float = CHECK_COST_RS) -> float:
+    return caught_rs - GOODWILL_RS * held - check_cost * checks
 
 
-def _bootstrap_net(df: pd.DataFrame, score_col: str, k: int, n_boot: int, seed: int) -> tuple[float, float]:
+def _bootstrap_net(df: pd.DataFrame, score_col: str, k: int, n_boot: int, seed: int,
+                   check_cost: float = CHECK_COST_RS) -> tuple[float, float]:
     """
     95% range of net Rs: resample claims within each month, re-pick top k, recompute.
     Ties are broken by submitted_at only (no claim_id); exact ties on both are rare and only swap identical-score claims.
@@ -74,15 +75,16 @@ def _bootstrap_net(df: pd.DataFrame, score_col: str, k: int, n_boot: int, seed: 
             order = np.lexsort((t_b, -s_b))          # highest score first, then earliest
             order = order[s_b[order] > 0][:k]        # only flagged claims, at most k
             caught = y_b[order] == 1
-            total += _net(a_b[order][caught].sum(), int((~caught).sum()), len(order))
+            total += _net(a_b[order][caught].sum(), int((~caught).sum()), len(order), check_cost)
         nets[b] = total
     return float(np.percentile(nets, 2.5)), float(np.percentile(nets, 97.5))
 
 
 def evaluate(df: pd.DataFrame, score_col: str = "score", k: int = CHECKS_PER_MONTH,
-             n_boot: int = 1000, seed: int = 42) -> tuple[dict, pd.DataFrame]:
+             n_boot: int = 1000, seed: int = 42, check_cost: float = CHECK_COST_RS) -> tuple[dict, pd.DataFrame]:
     """
     Score a ranking. `df` needs claim_id, submitted_at (datetime), is_fraud (0/1), claim_amount_inr and the score.
+    check_cost: rupees per check (policy §4: 260). 0 = sensitivity "desk is fixed staff".
     Returns (summary dict over all months, per-month DataFrame).
     """
     missing = [c for c in REQUIRED + [score_col] if c not in df.columns]
@@ -101,12 +103,12 @@ def evaluate(df: pd.DataFrame, score_col: str = "score", k: int = CHECKS_PER_MON
                              "fraud_caught": caught.astype(int), "fraud_rs_caught": np.where(caught, amt, 0.0),
                              "genuine_held": held.astype(int)})
                .groupby("month", as_index=False).sum())
-    monthly["net_rs"] = _net(monthly["fraud_rs_caught"], monthly["genuine_held"], monthly["checks"])
+    monthly["net_rs"] = _net(monthly["fraud_rs_caught"], monthly["genuine_held"], monthly["checks"], check_cost)
 
     n, n_fraud, n_checks = len(df), int(y.sum()), int(checked.sum())
     caught_rs = float(amt[caught].sum())
-    net = _net(caught_rs, int(held.sum()), n_checks)
-    lo, hi = _bootstrap_net(df, score_col, k, n_boot, seed) if n_boot else (np.nan, np.nan)
+    net = _net(caught_rs, int(held.sum()), n_checks, check_cost)
+    lo, hi = _bootstrap_net(df, score_col, k, n_boot, seed, check_cost) if n_boot else (np.nan, np.nan)
     scores = df[score_col].to_numpy(float)
     both_classes = 0 < n_fraud < n
 
@@ -122,6 +124,7 @@ def evaluate(df: pd.DataFrame, score_col: str = "score", k: int = CHECKS_PER_MON
         "net_rs_ci_low": lo,
         "net_rs_ci_high": hi,
         "net_rs_per_check": net / n_checks if n_checks else 0.0,
+        "fraud_rs_caught_per_check": caught_rs / n_checks if n_checks else 0.0,  # Farhan's metric
         "precision_at_k": caught.sum() / n_checks if n_checks else np.nan,
         "recall": caught.sum() / n_fraud if n_fraud else np.nan,
         "recall_rs": caught_rs / amt[y == 1].sum() if n_fraud else np.nan,

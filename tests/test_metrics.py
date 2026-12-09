@@ -118,3 +118,11 @@ def test_pick_top_k_works_with_duplicate_index():
     ])
     df.index = [0, 0, 1, 1]
     assert pick_top_k(df, k=40).tolist() == [False, True, False, False]
+
+
+def test_zero_check_cost_and_fraud_rs_per_check(example):
+    # Same 4 checks; with Rs 0 per check only goodwill is charged: 1,000 - 380 x 3 = -140.
+    s, monthly = evaluate(example, k=2, n_boot=0, check_cost=0)
+    assert s["checks"] == 4 and s["net_rs"] == 1000 - 380 * 3 == -140
+    assert list(monthly["net_rs"]) == [1000 - 380, -760]
+    assert s["fraud_rs_caught_per_check"] == pytest.approx(1000 / 4)   # Farhan's metric

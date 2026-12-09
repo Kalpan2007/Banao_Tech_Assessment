@@ -1,4 +1,6 @@
-# Model (Step 5)
+# Model (Step 5 + 5b)
+
+**Read this first:** sections 1-7 are the Step 5 analysis (kept as a record; they use Step 5's in-sample calibration). Section 8 is Step 5b: out-of-time calibration, post-May weighting, monthly backtest, cost sensitivity. Sections 9-10 describe the final saved model (5b).
 
 ## Setup
 
@@ -176,45 +178,159 @@ First design ("out-of-time with refit"): fit a helper model on the training wind
 
 Why the first design failed: in Fold B the 3 calibration months are Mar-May, and the helper was trained before March, so it had never seen a post-May claim. It ranked May claims badly, so Platt learned a nearly flat curve, the highest probability stayed tiny, and the check rule almost never fired. The model actually used for scoring HAS seen May, so calibrating its own recent scores fits better on Fold B (lower log loss on unseen validation rows, and p now reaches the levels where a check pays). On Fold A it is worse: that model ranks post-May claims upside down, and a sharper curve makes its wrong answers more confident. Fold B is the test-like fold, so the recent-months method is used. Risk: the curve is fitted on rows the model was trained on, which can make p slightly over-confident; the tables above are the out-of-time check.
 
-## 8. Final choice and why
+## 8. Step 5b: what changed and why
 
-- **Model:** Logistic regression, calibrated with Platt scaling, version 1.0.0, saved to `models/model.pkl` with its feature list. Trained on all 11,146 labelled claims (141 frauds, Apr 2025 - Jun 2026); Platt fitted on 2026-04-01 to 2026-07-01. For test claims use label cutoff 1 Jul 2026.
-- **Features (28):** all of `build_features()` except `new_partner`, `partner_age_days`, `serial_seen_before`, `p_labelled_claims`.
+Sections 1-7 are the Step 5 analysis, kept as a record (they use the Step 5 in-sample calibration). Step 5b made five changes. The rules for choosing were written in DECISIONS.md and committed to git **before** any 5b run.
+
+1. **Calibration is now out-of-time.** For each of the last 3 months of a training window, a model trained only on earlier claims scores that month; Platt is fitted on those scores only. Why: Step 5's in-sample Platt was fitted on rows the model had already learned, which can make p over-confident, and p drives the check rule.
+2. **`inspector_note_present` dropped** (27 features). It largely overlaps with `partner_inspected` (a note implies an inspection; 1,189 of 9,353 inspected claims have none) and its coefficient pointed the confusing way (note present → more fraud), which would make an odd reason.
+3. **Post-May weighting tested** (3× and 5×), under a pre-written rule.
+4. **Monthly backtest** for Apr, May and Jun 2026, retraining before each month.
+5. **Cost sensitivity**: Rs 260 vs Rs 0 per check, plus fraud Rs caught per check (Farhan).
+
+### 8.1 Out-of-time calibration vs Step 5's in-sample calibration
+
+Same model (27 features, unweighted), two ways to fit Platt, scored on unseen validation rows.
+
+| Fold | Calibration | Platt slope | Σp vs actual frauds | Highest p | Log loss | Brier | Checks | Net Rs |
+|---|---|---|---|---|---|---|---|---|
+| A | out-of-time, monthly (5b) | 1.04 | 19.5 vs 45 | 91.9% | 0.1577 | 0.0218 | 24 | -304 |
+| A | in-sample (Step 5) | 1.28 | 25.8 vs 45 | 98.4% | 0.1762 | 0.0241 | 31 | -1,640 |
+| B | out-of-time, monthly (5b) | 0.32 | 16.7 vs 22 | 12.5% | 0.1169 | 0.0280 | 0 | 0 |
+| B | in-sample (Step 5) | 0.75 | 21.5 vs 22 | 55.5% | 0.1042 | 0.0246 | 5 | 3,439 |
+
+Out-of-time calibration was a pre-registered choice for a clean method (no score used for calibration comes from a model that saw the claim), not because it scores better. On Fold B it scores **worse** than Step 5's in-sample curve (higher log loss and Brier, no checks at all), because its calibration months include May, scored by a model trained before May that ranks May upside down (the helpers for March and April never saw post-May claims either, but those months are pre-May too). On Fold A it is better. See the problem note in section 9.
+
+### 8.2 Post-May weighting (rule written before running)
+
+Rule: adopt a weight only if Fold B PR-AUC does not drop vs 1× AND, in both the Fold B model and the all-data model, `p_claims_30d` + `p_claims_90d` coefficients > 0 and `p_near_threshold_share_90d` coefficient > 0. If both 3× and 5× pass, take the higher Fold B PR-AUC (tie → 3×).
+
+| Post-May weight | Fold B PR-AUC | Fold B ROC-AUC | Fold B net Rs (95% range) | Checks / caught | Fold A PR-AUC | Behaviour direction OK (Fold B model / all-data model) |
+|---|---|---|---|---|---|---|
+| 1× | 0.381 | 0.852 | 0 (0 to 0) | 0 / 0 | 0.057 | no / no |
+| 3× | 0.428 | 0.836 | 0 (0 to 0) | 0 / 0 | 0.057 | no / yes |
+| 5× | 0.446 | 0.826 | 0 (0 to 0) | 0 / 0 | 0.057 | yes / yes |
+
+Fold A's PR-AUC is the same for every weight because Fold A's training data has no post-May rows, so the weight changes nothing there (the same is true of the Fold B Platt curve, fitted on Mar-May scores from models trained before each month).
+
+**Behaviour coefficients** (scaled inputs; + = more fraud). Post-May data says more claims and more near-threshold claims → more fraud (Step 4: May-Jun ROC-AUC 0.78 / 0.84 / 0.62 for claims 30d / 90d / near-threshold share).
+
+| Coefficient | 1× Fold B | 1× all data | 3× Fold B | 3× all data | 5× Fold B | 5× all data |
+|---|---|---|---|---|---|---|
+| `p_claims_30d` | -0.447 | -0.162 | -0.462 | -0.104 | -0.481 | -0.115 |
+| `p_claims_90d` | +0.218 | +0.139 | +0.445 | +0.282 | +0.612 | +0.377 |
+| `p_near_threshold_share_90d` | -0.044 | +0.146 | -0.006 | +0.206 | +0.023 | +0.230 |
+| `p_small_share_90d` | -0.183 | -0.106 | -0.202 | -0.048 | -0.212 | -0.012 |
+| `p_no_photo_share_90d` | +0.105 | +0.029 | +0.207 | +0.057 | +0.275 | +0.071 |
+| `p_volume_jump` | +0.207 | +0.082 | +0.259 | +0.162 | +0.302 | +0.240 |
+| *claims 30d + 90d* | -0.229 | -0.024 | -0.017 | +0.179 | +0.131 | +0.262 |
+
+- 3×: PR-AUC 0.428 vs 0.381 (ok); direction Fold B wrong, all data ok → **fails**.
+- 5×: PR-AUC 0.446 vs 0.381 (ok); direction Fold B ok, all data ok → **passes**.
+- 1× reference: direction Fold B wrong, all data wrong.
+
+**Result of the rule: post-May weight = 5×.**
+
+### 8.3 Monthly backtest (chosen setup)
+
+For each month: train on every labelled claim before the month starts (label cutoff = month start), calibrate out-of-time on the 3 months before it, score the month. This is how the model would have run live, retrained monthly. June is the same as Fold B.
+
+| Month | Claims | Frauds (Rs) | Training has post-May claims? | PR-AUC | ROC-AUC | Checks | Frauds caught (Rs) | Net Rs (95% range) | Rule (e), frozen labels: net Rs (checks) |
+|---|---|---|---|---|---|---|---|---|---|
+| Apr 2026 | 705 | 9 (Rs 36,986) | no | 0.282 | 0.719 | 9 | 2 (Rs 14,296) | 9,296 (-6,400 to 36,549) | 479 (9) |
+| May 2026 | 711 | 14 (Rs 21,450) | no | 0.013 | 0.227 | 5 | 0 (Rs 0) | -3,200 (-6,400 to -640) | -16,640 (26) |
+| Jun 2026 | 720 | 22 (Rs 45,673) | yes | 0.446 | 0.826 | 0 | 0 (Rs 0) | 0 (0 to 0) | 4,919 (36) |
+| **Apr-Jun total** | | | | | | 14 | 2 | **6,096** | -11,242 |
+
+Each month's range is a bootstrap within that month. A model trained before May has never seen the new pattern, which is why April and May are where it can go wrong; June is the only month whose model has seen post-May claims.
+
+### 8.4 Cost sensitivity: Rs 260 vs Rs 0 per check
+
+Rs 260 = policy §4 cost of a service contact. Rs 0 = "the desk is fixed staff". At Rs 0 the check rule itself changes (check if p × amount − (1−p) × 380 > 0), so more claims qualify; the table shows both the same checks re-priced and the re-optimised rule. Fraud Rs caught per check is Farhan's metric.
+
+| Period | Checks (Rs 260 rule) | Net Rs at Rs 260 | Same checks at Rs 0 | Checks (Rs 0 rule) | Net Rs at Rs 0 (re-optimised) | Fraud Rs caught per check (Rs 260 rule) |
+|---|---|---|---|---|---|---|
+| Apr 2026 | 9 | 9,296 | 11,636 | 13 | 13,260 | 1,588 |
+| May 2026 | 5 | -3,200 | -1,900 | 13 | -4,940 | 0 |
+| Jun 2026 | 0 | 0 | 0 | 0 | 0 | 0 |
+| Fold A (Apr-Jun, one model trained before Apr) | 24 | -304 | 5,936 | 34 | 5,280 | 596 |
+| **Backtest Apr-Jun total** | 14 | **6,096** | 9,736 | 26 | 8,320 | 1,021 |
+
+**The memo leads with Rs 260 per check** (decided in DECISIONS.md before these numbers were run): it is the cost in Kestrel's own ops policy (§4), and it is the conservative choice for the same checks - re-pricing them at Rs 260 can only lower net Rs. (With the rule re-optimised for Rs 0, a single month can go either way: May is worse at Rs 0 because the cheaper rule makes more wrong checks.) Even if the desk's salaries are fixed, every check uses one of only 40 monthly slots, a call to the customer and a delayed payout. Rs 0 is shown as a sensitivity, and fraud Rs caught per check answers Farhan's question directly.
+
+### 8.5 Calibration of the chosen setup (unseen rows)
+
+**Monthly backtest, Apr-Jun pooled** (each month scored by its own model)
+
+| Calibrated p bucket | Claims | Mean predicted p | Actual fraud rate | Frauds (actual) | Frauds expected (Σp) |
+|---|---|---|---|---|---|
+| < 0.5% | 1,174 | 0.20% | 1.70% | 20 | 2.3 |
+| 0.5-1% | 284 | 0.71% | 0.00% | 0 | 2.0 |
+| 1-2% | 364 | 1.48% | 1.37% | 5 | 5.4 |
+| 2-5% | 267 | 2.76% | 2.25% | 6 | 7.4 |
+| 5-10% | 25 | 6.73% | 36.00% | 9 | 1.7 |
+| 10-20% | 10 | 13.75% | 30.00% | 3 | 1.4 |
+| 20%+ | 12 | 45.53% | 16.67% | 2 | 5.5 |
+| **All** | 2,136 | 1.20% | 2.11% | 45 | 25.6 |
+
+Before calibration the same model's average p was 28.7% (balanced class weights inflate it on purpose). Brier score: uncalibrated 0.1431, calibrated 0.0200, always-say-the-average 0.0206.
+
+**June only (= Fold B)**
+
+| Calibrated p bucket | Claims | Mean predicted p | Actual fraud rate | Frauds (actual) | Frauds expected (Σp) |
+|---|---|---|---|---|---|
+| < 0.5% | 118 | 0.34% | 0.85% | 1 | 0.4 |
+| 0.5-1% | 82 | 0.72% | 0.00% | 0 | 0.6 |
+| 1-2% | 279 | 1.52% | 1.43% | 4 | 4.2 |
+| 2-5% | 221 | 2.74% | 2.71% | 6 | 6.1 |
+| 5-10% | 17 | 6.62% | 52.94% | 9 | 1.1 |
+| 10-20% | 3 | 11.94% | 66.67% | 2 | 0.4 |
+| **All** | 720 | 1.77% | 3.06% | 22 | 12.8 |
+
+Before calibration the same model's average p was 34.7% (balanced class weights inflate it on purpose). Brier score: uncalibrated 0.1917, calibrated 0.0279, always-say-the-average 0.0296.
+
+## 9. Final choice and why
+
+- **Model:** logistic regression, out-of-time Platt calibration, post-May weight 5×, version 1.1.0, saved to `models/model.pkl` with its feature list. Trained on all 11,146 labelled claims (141 frauds, Apr 2025 - Jun 2026). Platt fitted on out-of-time scores for Apr, May and Jun 2026 (each from a model trained only on earlier claims). For test claims use label cutoff 1 Jul 2026.
+- **Features (27):** all of `build_features()` except `new_partner`, `partner_age_days` (fairness), `serial_seen_before`, `p_labelled_claims` (clock risk) and `inspector_note_present` (largely overlaps with `partner_inspected`).
 - **Most influential inputs in the saved model:**
 
 | Feature | Typical effect on log-odds (std across claims) | Direction |
 |---|---|---|
-| `auto_approved` | 0.84 | higher → more fraud |
-| `amount_to_list_price` | 0.68 | higher → more fraud |
-| `family` | 0.56 | highest: Robot Vacuum, lowest: Room Heater |
+| `p_past_frauds` | 0.91 | higher → less fraud |
+| `auto_approved` | 0.87 | higher → more fraud |
+| `family` | 0.84 | highest: Robot Vacuum, lowest: Room Heater |
+| `amount_to_list_price` | 0.71 | higher → more fraud |
+| `p_fraud_rate_smoothed` | 0.69 | higher → more fraud |
+| `p_recent_frauds` | 0.54 | higher → more fraud |
+| `after_policy_change` | 0.47 | higher → less fraud |
+| `partner_type` | 0.46 | highest: authorised_service_centre, lowest: freelance_technician |
 | `customer_prior_claims` | 0.45 | higher → more fraud |
-| `partner_type` | 0.43 | highest: franchise, lowest: freelance_technician |
-| `p_recent_frauds` | 0.34 | higher → more fraud |
-| `serial_format` | 0.32 | highest: hyphen, lowest: leading_space |
-| `claim_amount_inr` | 0.31 | higher → less fraud |
-| `after_policy_change` | 0.29 | higher → less fraud |
-| `inspector_note_present` | 0.29 | higher → more fraud |
-| `partner_inspected` | 0.20 | higher → less fraud |
-| `p_claims_30d` | 0.17 | higher → less fraud |
-
+| `p_claims_90d` | 0.38 | higher → more fraud |
+| `claim_amount_inr` | 0.35 | higher → less fraud |
+| `serial_format` | 0.34 | highest: lowercase, lowest: leading_space |
 
 ### Honest summary
 
-- **Versus doing nothing (Fold B):** net Rs 3,439, 95% range -1,280 to 9,755 from 5 checks in one month. Small, and the range touches zero.
-- **Versus the simple rule (e) with frozen labels (Fold B):** model − rule = -1,480 (95% range -11,577 to 7,112). Within the noise: the model does NOT clearly beat a one-line rule on this month. What the model adds: a probability per claim, so it checks only when the rupees justify it (in Fold B 3 of its 5 checks were fraud vs 16 of the rule's 36 - one month, very few checks, so treat this as a hint), reasons per claim, and a signal that does not expire - a 60-day rule on labels frozen at 1 Jul flags nobody by September, because no newer labels arrive.
-- **Calibration holds on Fold B only** (Σp 21.4 vs 22 frauds; Brier better than always saying the average). On Fold A it fails (Brier worse than the average; the 20%+ bucket predicts about 50% but about 9% are fraud), because that model never saw post-May claims. The Platt curve is also fitted on the model's own training rows. Treat p as a good guide, not an exact rate.
-- **Expect test to be weaker than Fold B.** Test labels are frozen at 1 Jul for all of Jul-Sep, so they are 0-3 months old; in Fold B's June they were at most 1 month old. The 30-day-delay ablation shows how sensitive the model is to label age (below), so August and September will likely score below the Fold B figures.
-- **It depends on fresh fraud labels:** with a 30-day label delay, Fold B net Rs falls from 4,079 to -1,920 and PR-AUC from 0.341 to 0.041 (all-features model, section 4; base rate 0.031). Kestrel should feed investigation outcomes back monthly and refresh the model's labels.
-- **Open question:** dropping the partner-behaviour group scored better on Fold B (5,806 vs 4,079, range of the difference 0 to 4,546). I kept the group: it was not a planned simplification, the gain is one month of 22 frauds, and behaviour is the only signal that can react to a brand-new outlet before any label exists. Revisit when more post-May labels arrive.
+- **Monthly backtest Apr-Jun:** net Rs 6,096 in total vs Rs 0 for doing nothing and -11,242 for rule (e) with frozen labels. By month: Apr 9,296, May -3,200, Jun 0.
+- **June (= Fold B), model vs rule (e) with frozen labels:** 0 vs 4,919; difference -4,919 (paired 95% range -17,001 to 4,602) - within the noise.
+- **Calibration is now fully out-of-time.** Pooled backtest: Σp 25.6 vs 45 actual frauds; June: Σp 12.8 vs 22.
+- **Expect test to be weaker than June.** Test labels are frozen at 1 Jul for all of Jul-Sep (0-3 months old), and Step 5's 30-day-delay ablation showed the model is very sensitive to label age. Kestrel should feed investigation outcomes back monthly.
+- **Problem: the out-of-time calibration is too flat to drive the check rule.** The saved model's Platt slope is 0.21. On the Apr-Jun 2026 claims, its raw scores run up to 4.8 on the log-odds scale (0 = even odds), yet calibrated p only reaches 6.8%, and only 5 of those 2,136 claims would pass the check rule. Cause: of the 3 calibration months, May is scored by a model trained before May, which ranks May upside down (section 8.3: ROC-AUC 0.227), so the fitted curve flattens. The June table above shows the cost: claims given 5-10% were fraud 9 times in 17. Ranking (PR-AUC) is unaffected; only the size of p and so the check decision suffer. This is the price of a fully out-of-time curve straight after a regime change. The saved curve is frozen, so test scoring will stay this flat. It is expected to sharpen only when the model is retrained and recalibrated with July+ labels (leaving May out of the calibration months alone would raise the slope to about 0.5). Options are listed in DECISIONS.md; not changed here because the 5b choices were fixed in advance.
+- **Behaviour direction only partly fixed by weighting:** with 5×, claims 30d + 90d together and the near-threshold share point the right way (the pre-written rule), but `p_claims_30d` on its own is still negative - it overlaps heavily with `p_claims_90d`.
+- **Label-history signs:** `p_past_frauds` gets a negative sign while `p_fraud_rate_smoothed` and `p_recent_frauds` are positive. They are strongly correlated, so read them as one group; plain-English reasons (Step 9) should explain them together, not one by one.
+- **Everything rests on few frauds** (22 in June, 45 in Apr-Jun). Treat every rupee figure as a range.
 
-## 9. What I threw away
+## 10. What I threw away
 
 - Accuracy as a target: every model here scores about the same accuracy as checking nothing.
 - Ranking by probability alone (always 40 checks): compare the last column of the results tables.
 - Isotonic calibration: with ~30 frauds per calibration window it would make a jagged step function.
-- Out-of-time calibration with refit (my first design, section 7): its helper model never saw a post-May claim, so the curve went flat and almost nothing was ever worth checking.
+- Step 5's first calibration (out-of-time with one helper and refit): curve went flat (section 7).
+- Step 5's in-sample calibration: replaced in 5b by out-of-time monthly calibration for method cleanliness, although it scored better on Fold B (section 8.1).
 - A random train/validation split: forbidden (time order matters; the policy changed in May 2026).
 - LightGBM: not better beyond the noise on Fold B (section 3), and harder to explain.
-- Features: `new_partner`, `partner_age_days`, `serial_seen_before`, `p_labelled_claims` (section 6).
+- Features: `new_partner`, `partner_age_days`, `serial_seen_before`, `p_labelled_claims` (section 6), `inspector_note_present` (5b).
 - Down-weighting legacy Zoho rows: no clear gain (section 4).
-- My first selection rule, which weighed Fold A and Fold B equally: it picked LightGBM and a feature set on the strength of Fold A, where every model is worse than random after May. Replaced by "Fold B decides" after seeing that. This was a choice made on validation results, so Fold B numbers are somewhat optimistic; the test set was never used.
+- Post-May weights not chosen: 1×, 3× (section 8.2).
+- My first Step 5 selection rule, which weighed Fold A and Fold B equally (see DECISIONS.md). Fold B was used for design choices, so its numbers are somewhat optimistic; the test set was never used.

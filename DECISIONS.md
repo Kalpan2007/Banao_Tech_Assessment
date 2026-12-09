@@ -365,3 +365,62 @@ partner-behaviour coefficients point the way the post-May data shows (more claim
     next to it.
   - Rs 0 per check ("the desk is fixed staff") is shown as a sensitivity only. Even if the salaries are already
     paid, each check still uses one of the 40 monthly slots.
+
+## 2026-12-09 21:10 - Step 5b: results (after the rules above)
+
+**Code.**
+- `train.py`: `fit_model(..., calibration="oot_monthly")`, post-May weighting, monthly backtest, cost table.
+  Step 5 sections 1-7 are kept as a record. 5b is report section 8; the final model is in section 9.
+- `metrics.evaluate(check_cost=...)` and `fraud_rs_caught_per_check`, with a new hand-worked test (20 tests pass).
+- Model version 1.1.0.
+
+**Weighting (rule applied mechanically).**
+- 1×: Fold B PR-AUC 0.381; direction wrong in both models.
+- 3×: PR-AUC 0.428; direction wrong in the Fold B model (claims sum -0.017) → fails.
+- 5×: PR-AUC 0.446; claims sum +0.131 (Fold B) / +0.262 (all data); near-threshold +0.023 / +0.230 → passes.
+- **Adopted 5×.**
+- Caveat: p_claims_30d alone is still negative. It overlaps with p_claims_90d, which the rule judges together.
+
+**Out-of-time calibration: cleaner, but too flat right after the regime change.**
+- The saved model's Platt slope is 0.21, so calibrated p tops out around 7%. Only 5 of the 2,136 Apr-Jun claims
+  would pass the check rule.
+- June backtest: 0 checks, although 9 of 17 claims rated 5-10% were fraud.
+- Cause: May's calibration scores come from a model trained before May, which ranks May upside down (ROC-AUC 0.227).
+- Ranking is unaffected. This is a known cost of the pre-registered choice. Not changed here.
+- **Options for Kalpan to decide (none applied):**
+  - (a) Keep it as it is. The curve sharpens by itself once months scored by post-May-trained models exist.
+  - (b) Calibrate only on out-of-time months whose model saw post-May claims. Today that is June alone
+    (22 frauds), and it cannot be validated out-of-time until July labels exist.
+  - (c) Leave the regime-break month (May) out of the calibration set.
+
+**Monthly backtest (5×, out-of-time).**
+
+| Month | Net Rs | PR-AUC | Checks | Frauds caught |
+|---|---|---|---|---|
+| Apr | +9,296 | 0.282 | 9 | 2 (big-ticket) |
+| May | -3,200 | 0.013 | 5 | 0 |
+| Jun | 0 | 0.446 | 0 | 0 |
+| **Total** | **+6,096** | | | |
+
+- Rule (e) with frozen labels, same months: -11,242 total.
+- May fails because its model never saw the new pattern.
+
+**Cost sensitivity.**
+- Backtest total: +6,096 at Rs 260 per check; +8,320 with the rule re-optimised for Rs 0.
+- Fraud Rs caught per check: 1,021.
+- The memo leads with Rs 260 (decided before the run; see above).
+
+**Other.** `p_past_frauds` gets a negative sign while the rate and recent-fraud features are positive (collinear).
+Step 9 reasons should explain the label-history group as one.
+
+**Verifier round 1 (Step 5b): 7 PASS, 1 FAIL (wording). Fixed in model.md:**
+- **(a) My pre-registered sentence was wrong as written.** "Rs 260 can only make the model look worse than Rs 0" is
+  true only for the same checks. With the rule re-optimised for Rs 0, May is worse (-4,940 vs -3,200).
+  The memo still leads with Rs 260; the reasoning is now stated precisely.
+- **(b)** "Fixes itself" was replaced: the saved curve is frozen, so test scoring stays flat until the model is
+  retrained and recalibrated with July+ labels. Leaving May out would give a slope of about 0.5 (the verifier
+  measured 0.51).
+- **(c)** "Duplicates" is now "largely overlaps": 1,189 of 9,353 inspected claims have no note.
+- **(d)** Section 8.1 now says out-of-time calibration was chosen for method cleanliness and scores worse on Fold B.
+- Also explained why Fold A PR-AUC is the same for every weight (no post-May rows in Fold A training).
+- Verifier round 2 (Step 5b): all PASS; numbers unchanged. One more sentence in 8.1 made precise (text only; model.pkl md5 unchanged).

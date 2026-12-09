@@ -39,6 +39,7 @@ from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import FunctionTransformer, OneHotEncoder, StandardScaler
 
 from baselines import recent_partner_fraud
+from clean import POLICY_CHANGE_DATE
 from features import (BEHAVIOUR_FEATURES, CATEGORICAL_FEATURES, FEATURE_COLUMNS, LABEL_FEATURES, build_features,
                       build_features_by_quarter)
 from masking import mask_text
@@ -49,7 +50,7 @@ CLEAN = ROOT / "data" / "clean"
 MODEL_PATH = ROOT / "models" / "model.pkl"
 REPORT = ROOT / "reports" / "model.md"
 
-MODEL_VERSION = "1.0.0"
+MODEL_VERSION = "1.1.0"   # 1.0.0 = Step 5; 1.1.0 = Step 5b
 TRAIN_END = pd.Timestamp("2026-07-01")        # all labelled claims are before this; also the test label cutoff
 FOLDS = {                                     # name -> (validation start = label cutoff, validation end)
     "A": (pd.Timestamp("2026-04-01"), pd.Timestamp("2026-07-01")),
@@ -71,6 +72,13 @@ LOG_COLUMNS = ["claim_amount_inr", "customer_prior_claims", "partner_age_days", 
                "p_claims_90d", "p_volume_jump", "p_labelled_claims", "p_past_frauds", "p_recent_frauds"]
 MODEL_NAMES = {"lr": "Logistic regression", "lgbm": "LightGBM (5-seed mean)"}
 DECIDE = "B"   # deciding fold: the only one whose training data includes post-May claims (see report section 1)
+
+# ---- Step 5b (rules pre-registered in DECISIONS.md before any 5b run) ----
+STEP5B_FEATURES = [c for c in FEATURE_COLUMNS if c not in
+                   ("new_partner", "partner_age_days", "serial_seen_before", "p_labelled_claims",  # Step 5 drops
+                    "inspector_note_present")]                                                   # 5b drop
+POST_MAY_WEIGHTS = [1, 3, 5]
+BACKTEST_MONTHS = [pd.Timestamp("2026-04-01"), pd.Timestamp("2026-05-01"), pd.Timestamp("2026-06-01")]
 
 
 def without(*cols: str) -> list[str]:
@@ -154,7 +162,13 @@ def fit_model(kind, features, X, y, t, weight, window_end, calibration: str = "r
 
     calibration="recent" (used): fit the model on the whole training window, then fit Platt on THAT model's
         scores for the last 3 months of the window. Recent months look most like the claims we will score.
-    calibration="oot_refit" (tried, thrown away): fit a helper model on the window minus its last 3 months, fit
+    calibration="oot_monthly" (Step 5b, used for the final model): for each of the last 3 months M of the window,
+        fit a helper model only on claims before M and score month M. Platt is fitted on those out-of-time scores
+        only. Then the model is refitted on the whole window and the curve is applied. No score used for
+        calibration comes from a model that saw that claim.
+    calibration="recent" (Step 5, replaced in 5b): Platt fitted on the final model's own scores for the last 3
+        months - in-sample, so it can be over-confident.
+    calibration="oot_refit" (Step 5 first try, thrown away): fit a helper model on the window minus its last 3 months, fit
         Platt on its scores for those 3 held-out months, then refit on the whole window and reuse the curve.
         It broke under the May 2026 policy change: the helper had never seen a post-May claim, so its curve was
         almost flat and no claim ever cleared the check rule (see reports/model.md, section 7).
@@ -166,6 +180,18 @@ def fit_model(kind, features, X, y, t, weight, window_end, calibration: str = "r
         full = make_pipeline(kind, features, seed).fit(X[features], y, model__sample_weight=weight)
         if calibration == "recent":
             platt = fit_platt(raw_logit(full, X.loc[recent, features]), y[recent])
+        elif calibration == "oot_monthly":
+            raws, ys = [], []
+            for k in range(CALIBRATION_MONTHS, 0, -1):
+                m_start = window_end - pd.DateOffset(months=k)
+                m_end = m_start + pd.DateOffset(months=1)
+                before = (t < m_start).to_numpy()
+                month = ((t >= m_start) & (t < m_end)).to_numpy()
+                helper = make_pipeline(kind, features, seed).fit(X.loc[before, features], y[before],
+                                                                 model__sample_weight=weight[before])
+                raws.append(raw_logit(helper, X.loc[month, features]))
+                ys.append(y[month])
+            platt = fit_platt(np.concatenate(raws), np.concatenate(ys))
         else:
             helper = make_pipeline(kind, features, seed).fit(X.loc[~recent, features], y[~recent],
                                                              model__sample_weight=weight[~recent])
@@ -185,9 +211,26 @@ def predict_uncalibrated(bundle: dict, X: pd.DataFrame) -> np.ndarray:
     return np.mean([m["pipeline"].predict_proba(X[bundle["features"]])[:, 1] for m in bundle["members"]], axis=0)
 
 
-def expected_rs(p: np.ndarray, amount) -> np.ndarray:
+def expected_rs(p: np.ndarray, amount, check_cost: float = CHECK_COST_RS) -> np.ndarray:
     """CLAUDE.md rule 8: rupees saved by checking = p x amount - (1-p) x 380 - 260. Check only if > 0."""
-    return p * np.asarray(amount, float) - (1 - p) * GOODWILL_RS - CHECK_COST_RS
+    return p * np.asarray(amount, float) - (1 - p) * GOODWILL_RS - check_cost
+
+
+def post_may_weight(rows: pd.DataFrame, w: float) -> np.ndarray:
+    """Step 5b: claims on/after 1 May 2026 count w times in training (w=1 = unweighted)."""
+    return np.where(rows["submitted_at"].to_numpy() >= np.datetime64(POLICY_CHANGE_DATE), float(w), 1.0)
+
+
+def lr_coefficients(bundle: dict) -> dict:
+    """Logistic-regression coefficient per (scaled) input column, by name."""
+    pipe = bundle["members"][0]["pipeline"]
+    names = [x.split("__", 1)[1] for x in pipe["prep"].get_feature_names_out()]
+    return dict(zip(names, pipe["model"].coef_[0]))
+
+
+def behaviour_direction_ok(coef: dict) -> bool:
+    """Pre-registered rule: claims_30d + claims_90d > 0 (judged together) and near-threshold share > 0."""
+    return (coef["p_claims_30d"] + coef["p_claims_90d"] > 0) and coef["p_near_threshold_share_90d"] > 0
 
 
 # ---- scoring --------------------------------------------------------------------------------------------------
@@ -358,7 +401,10 @@ def main() -> None:
                            weight_of(tr, legacy_w), FOLDS[fold][0], calibration)
         return bundle, predict_proba(bundle, X_va)
 
-    L = ["# Model (Step 5)\n"]
+    L = ["# Model (Step 5 + 5b)\n",
+         "**Read this first:** sections 1-7 are the Step 5 analysis (kept as a record; they use Step 5's in-sample "
+         "calibration). Section 8 is Step 5b: out-of-time calibration, post-May weighting, monthly backtest, cost "
+         "sensitivity. Sections 9-10 describe the final saved model (5b).\n"]
     results, probs, bundles = {}, {}, {}
 
     # ---- 1. main comparison -------------------------------------------------------------------------------------
@@ -623,93 +669,289 @@ def main() -> None:
              "its wrong answers more confident. Fold B is the test-like fold, so the recent-months method is used. Risk: the curve is fitted on rows the model was "
              "trained on, which can make p slightly over-confident; the tables above are the out-of-time check.\n")
 
-    # ---- 8. final model on all data ----------------------------------------------------------------------------------
-    print("Final model on all labelled claims ...")
+    # =================================================================================================================
+    # STEP 5b
+    # =================================================================================================================
+    print("Step 5b ...")
+    F5B = STEP5B_FEATURES
+    FEATURE_SETS["5b"] = F5B
     X_all = build_features_by_quarter(train, history)
-    final = fit_model(family, final_features, X_all, train["is_fraud"].to_numpy(int), train["submitted_at"],
-                      weight_of(train, final_w), TRAIN_END)
+    y_all = train["is_fraud"].to_numpy(int)
+
+    def run5b(fold_or_month, w, calibration="oot_monthly"):
+        """Fit the 5b model for a fold name ("A"/"B") or a backtest month start; return (bundle, va, X_va, p)."""
+        if isinstance(fold_or_month, str):
+            tr, X_tr, va, X_va = data(fold_or_month, 0)
+            end_ = FOLDS[fold_or_month][0]
+        else:
+            m = fold_or_month
+            key = ("month", m)
+            if key not in cache:
+                cache[key] = fold_data(train, history, m, m + pd.DateOffset(months=1))
+            tr, X_tr, va, X_va = cache[key]
+            end_ = m
+        b = fit_model("lr", F5B, X_tr, tr["is_fraud"].to_numpy(int), tr["submitted_at"],
+                      post_may_weight(tr, w), end_, calibration)
+        return b, va, X_va, predict_proba(b, X_va)
+
+    def fit_all(w):
+        return fit_model("lr", F5B, X_all, y_all, train["submitted_at"], post_may_weight(train, w), TRAIN_END,
+                         "oot_monthly")
+
+    L.append("## 8. Step 5b: what changed and why\n")
+    L.append("Sections 1-7 are the Step 5 analysis, kept as a record (they use the Step 5 in-sample calibration). "
+             "Step 5b made five changes. The rules for choosing were written in DECISIONS.md and committed to git "
+             "**before** any 5b run.\n")
+    L.append("1. **Calibration is now out-of-time.** For each of the last 3 months of a training window, a model "
+             "trained only on earlier claims scores that month; Platt is fitted on those scores only. Why: Step 5's "
+             "in-sample Platt was fitted on rows the model had already learned, which can make p over-confident, and "
+             "p drives the check rule.")
+    L.append("2. **`inspector_note_present` dropped** (27 features). It largely overlaps with `partner_inspected` "
+             "(a note implies an inspection; 1,189 of 9,353 inspected claims have none) and its coefficient pointed "
+             "the confusing way (note present → more fraud), which would make an odd reason.")
+    L.append("3. **Post-May weighting tested** (3× and 5×), under a pre-written rule.")
+    L.append("4. **Monthly backtest** for Apr, May and Jun 2026, retraining before each month.")
+    L.append("5. **Cost sensitivity**: Rs 260 vs Rs 0 per check, plus fraud Rs caught per check (Farhan).\n")
+
+    # ---- 8.1 calibration: out-of-time vs in-sample ----
+    print("  calibration comparison ...")
+    L.append("### 8.1 Out-of-time calibration vs Step 5's in-sample calibration\n")
+    L.append("Same model (27 features, unweighted), two ways to fit Platt, scored on unseen validation rows.\n")
+    L.append("| Fold | Calibration | Platt slope | Σp vs actual frauds | Highest p | Log loss | Brier | Checks | Net Rs |")
+    L.append("|---|---|---|---|---|---|---|---|---|")
+    for fold in FOLDS:
+        for cal in ["oot_monthly", "recent"]:
+            b, va, X_va, p = run5b(fold, 1, cal)
+            yv = va["is_fraud"].to_numpy(int)
+            s_c, _ = evaluate(va.assign(score=expected_rs(p, va["claim_amount_inr"])), n_boot=0)
+            L.append(f"| {fold} | {'out-of-time, monthly (5b)' if cal == 'oot_monthly' else 'in-sample (Step 5)'} "
+                     f"| {b['members'][0]['platt'][0]:.2f} | {p.sum():.1f} vs {int(yv.sum())} | {p.max():.1%} "
+                     f"| {log_loss(yv, p):.4f} | {brier_score_loss(yv, p):.4f} | {s_c['checks']} | {rs(s_c['net_rs'])} |")
+    L.append("\nOut-of-time calibration was a pre-registered choice for a clean method (no score used for "
+             "calibration comes from a model that saw the claim), not because it scores better. On Fold B it scores "
+             "**worse** than Step 5's in-sample curve (higher log loss and Brier, no checks at all), because its "
+             "calibration months include May, scored by a model trained before May that ranks May upside down (the "
+             "helpers for March and April never saw post-May claims either, but those months are pre-May too). On Fold A it "
+             "is better. See the problem note in section 9.\n")
+
+    # ---- 8.2 post-May weighting ----
+    print("  weighting ...")
+    L.append("### 8.2 Post-May weighting (rule written before running)\n")
+    L.append("Rule: adopt a weight only if Fold B PR-AUC does not drop vs 1× AND, in both the Fold B model and the "
+             "all-data model, `p_claims_30d` + `p_claims_90d` coefficients > 0 and `p_near_threshold_share_90d` "
+             "coefficient > 0. If both 3× and 5× pass, take the higher Fold B PR-AUC (tie → 3×).\n")
+    L.append("| Post-May weight | Fold B PR-AUC | Fold B ROC-AUC | Fold B net Rs (95% range) | Checks / caught "
+             "| Fold A PR-AUC | Behaviour direction OK (Fold B model / all-data model) |")
+    L.append("|---|---|---|---|---|---|---|")
+    wres = {}
+    beh_cols = ["p_claims_30d", "p_claims_90d", "p_near_threshold_share_90d", "p_small_share_90d",
+                "p_no_photo_share_90d", "p_volume_jump"]
+    for w in POST_MAY_WEIGHTS:
+        bB, vaB, _, pB = run5b("B", w)
+        sB = score(vaB, pB)
+        _, vaA, _, pA = run5b("A", w)
+        ball = fit_all(w)
+        cB, cAll = lr_coefficients(bB), lr_coefficients(ball)
+        wres[w] = dict(bundleB=bB, pB=pB, sB=sB, prA=average_precision_score(vaA["is_fraud"], pA),
+                       cB=cB, cAll=cAll, okB=behaviour_direction_ok(cB), okAll=behaviour_direction_ok(cAll),
+                       all_bundle=ball)
+        r = wres[w]
+        L.append(f"| {w}× | {sB['pr_auc']:.3f} | {sB['roc_auc']:.3f} | {rs(sB['net_rs'])} "
+                 f"({rs(sB['net_rs_ci_low'])} to {rs(sB['net_rs_ci_high'])}) | {sB['checks']} / {sB['fraud_caught']} "
+                 f"| {r['prA']:.3f} | {'yes' if r['okB'] else 'no'} / {'yes' if r['okAll'] else 'no'} |")
+    L.append("\nFold A's PR-AUC is the same for every weight because Fold A's training data has no post-May rows, "
+             "so the weight changes nothing there (the same is true of the Fold B Platt curve, fitted on Mar-May scores "
+             "from models trained before each month).")
+    L.append("\n**Behaviour coefficients** (scaled inputs; + = more fraud). Post-May data says more claims and more "
+             "near-threshold claims → more fraud (Step 4: May-Jun ROC-AUC 0.78 / 0.84 / 0.62 for claims 30d / 90d / "
+             "near-threshold share).\n")
+    L.append("| Coefficient | " + " | ".join(f"{w}× Fold B | {w}× all data" for w in POST_MAY_WEIGHTS) + " |")
+    L.append("|---|" + "---|" * (2 * len(POST_MAY_WEIGHTS)))
+    for c in beh_cols:
+        L.append(f"| `{c}` | " + " | ".join(f"{wres[w]['cB'][c]:+.3f} | {wres[w]['cAll'][c]:+.3f}"
+                                             for w in POST_MAY_WEIGHTS) + " |")
+    L.append("| *claims 30d + 90d* | " + " | ".join(
+        f"{wres[w]['cB']['p_claims_30d'] + wres[w]['cB']['p_claims_90d']:+.3f} | "
+        f"{wres[w]['cAll']['p_claims_30d'] + wres[w]['cAll']['p_claims_90d']:+.3f}" for w in POST_MAY_WEIGHTS) + " |")
+    base_pr = round(wres[1]["sB"]["pr_auc"], 3)
+    passing = [w for w in POST_MAY_WEIGHTS if w != 1 and round(wres[w]["sB"]["pr_auc"], 3) >= base_pr
+               and wres[w]["okB"] and wres[w]["okAll"]]
+    chosen_w = max(passing, key=lambda w: (round(wres[w]["sB"]["pr_auc"], 3), -w)) if passing else 1
+    L.append("")
+    for w in POST_MAY_WEIGHTS[1:]:
+        r = wres[w]
+        why = []
+        why.append(f"PR-AUC {r['sB']['pr_auc']:.3f} vs {base_pr:.3f} ({'ok' if round(r['sB']['pr_auc'], 3) >= base_pr else 'drops'})")
+        why.append(f"direction Fold B {'ok' if r['okB'] else 'wrong'}, all data {'ok' if r['okAll'] else 'wrong'}")
+        L.append(f"- {w}×: " + "; ".join(why) + f" → **{'passes' if w in passing else 'fails'}**.")
+    L.append(f"- 1× reference: direction Fold B {'ok' if wres[1]['okB'] else 'wrong'}, all data "
+             f"{'ok' if wres[1]['okAll'] else 'wrong'}.")
+    L.append(f"\n**Result of the rule: post-May weight = {chosen_w}×.**\n")
+
+    # ---- 8.3 monthly backtest ----
+    print("  monthly backtest ...")
+    L.append("### 8.3 Monthly backtest (chosen setup)\n")
+    L.append("For each month: train on every labelled claim before the month starts (label cutoff = month start), "
+             "calibrate out-of-time on the 3 months before it, score the month. This is how the model would have "
+             "run live, retrained monthly. June is the same as Fold B.\n")
+    L.append("| Month | Claims | Frauds (Rs) | Training has post-May claims? | PR-AUC | ROC-AUC | Checks | Frauds caught (Rs) "
+             "| Net Rs (95% range) | Rule (e), frozen labels: net Rs (checks) |")
+    L.append("|---|---|---|---|---|---|---|---|---|---|")
+    bt = {}
+    for m in BACKTEST_MONTHS:
+        b, va, X_va, p = run5b(m, chosen_w)
+        s_m = score(va, p)
+        rule = recent_partner_fraud(va, train[train["submitted_at"] < m]).astype(float).to_numpy()
+        s_r, _ = evaluate(va.assign(score=rule), n_boot=0)
+        bt[m] = dict(bundle=b, va=va, X_va=X_va, p=p, s=s_m, rule=s_r)
+        L.append(f"| {m:%b %Y} | {len(va):,} | {int(va['is_fraud'].sum())} (Rs "
+                 f"{rs(va.loc[va['is_fraud'] == 1, 'claim_amount_inr'].sum())}) | {'yes' if m > POLICY_CHANGE_DATE else 'no'} "
+                 f"| {s_m['pr_auc']:.3f} | {s_m['roc_auc']:.3f} | {s_m['checks']} | {s_m['fraud_caught']} "
+                 f"(Rs {rs(s_m['fraud_rs_caught'])}) | {rs(s_m['net_rs'])} ({rs(s_m['net_rs_ci_low'])} to "
+                 f"{rs(s_m['net_rs_ci_high'])}) | {rs(s_r['net_rs'])} ({s_r['checks']}) |")
+    tot_net = sum(bt[m]["s"]["net_rs"] for m in BACKTEST_MONTHS)
+    tot_rule = sum(bt[m]["rule"]["net_rs"] for m in BACKTEST_MONTHS)
+    L.append(f"| **Apr-Jun total** | | | | | | {sum(bt[m]['s']['checks'] for m in BACKTEST_MONTHS)} "
+             f"| {sum(bt[m]['s']['fraud_caught'] for m in BACKTEST_MONTHS)} | **{rs(tot_net)}** | {rs(tot_rule)} |")
+    L.append("\nEach month's range is a bootstrap within that month. A model trained before May has never seen the "
+             "new pattern, which is why April and May are where it can go wrong; June is the only month whose "
+             "model has seen post-May claims.\n")
+
+    # ---- 8.4 cost sensitivity ----
+    print("  cost sensitivity ...")
+    L.append("### 8.4 Cost sensitivity: Rs 260 vs Rs 0 per check\n")
+    L.append("Rs 260 = policy §4 cost of a service contact. Rs 0 = \"the desk is fixed staff\". At Rs 0 the check rule "
+             "itself changes (check if p × amount − (1−p) × 380 > 0), so more claims qualify; the table shows both the "
+             "same checks re-priced and the re-optimised rule. Fraud Rs caught per check is Farhan's metric.\n")
+    L.append("| Period | Checks (Rs 260 rule) | Net Rs at Rs 260 | Same checks at Rs 0 | Checks (Rs 0 rule) "
+             "| Net Rs at Rs 0 (re-optimised) | Fraud Rs caught per check (Rs 260 rule) |")
+    L.append("|---|---|---|---|---|---|---|")
+    cost_rows = [(f"{m:%b %Y}", bt[m]["va"], bt[m]["p"]) for m in BACKTEST_MONTHS]
+    _, vaA5, _, pA5 = run5b("A", chosen_w)
+    cost_rows.append(("Fold A (Apr-Jun, one model trained before Apr)", vaA5, pA5))
+    tot = dict(c260=0, n260=0, same0=0, c0=0, n0=0, caught=0.0)
+    for name, va, p in cost_rows:
+        s260, _ = evaluate(va.assign(score=expected_rs(p, va["claim_amount_inr"], CHECK_COST_RS)), n_boot=0)
+        s0, _ = evaluate(va.assign(score=expected_rs(p, va["claim_amount_inr"], 0)), n_boot=0, check_cost=0)
+        same0 = s260["net_rs"] + CHECK_COST_RS * s260["checks"]
+        L.append(f"| {name} | {s260['checks']} | {rs(s260['net_rs'])} | {rs(same0)} | {s0['checks']} | {rs(s0['net_rs'])} "
+                 f"| {rs(s260['fraud_rs_caught_per_check'])} |")
+        if not name.startswith("Fold A"):
+            tot["c260"] += s260["checks"]; tot["n260"] += s260["net_rs"]; tot["same0"] += same0
+            tot["c0"] += s0["checks"]; tot["n0"] += s0["net_rs"]; tot["caught"] += s260["fraud_rs_caught"]
+    L.append(f"| **Backtest Apr-Jun total** | {tot['c260']} | **{rs(tot['n260'])}** | {rs(tot['same0'])} | {tot['c0']} "
+             f"| {rs(tot['n0'])} | {rs(tot['caught'] / tot['c260']) if tot['c260'] else '-'} |")
+    L.append("\n**The memo leads with Rs 260 per check** (decided in DECISIONS.md before these numbers were run): it is "
+             "the cost in Kestrel's own ops policy (§4), and it is the conservative choice for the same checks - re-pricing "
+             "them at Rs 260 can only lower net Rs. (With the rule re-optimised for Rs 0, a single month can go either "
+             "way: May is worse at Rs 0 because the cheaper rule makes more wrong checks.) Even if the desk's salaries are fixed, every check uses one of only 40 "
+             "monthly slots, a call to the customer and a delayed payout. Rs 0 is shown as a sensitivity, and fraud "
+             "Rs caught per check answers Farhan's question directly.\n")
+
+    # ---- 8.5 calibration tables for the chosen setup ----
+    L.append("### 8.5 Calibration of the chosen setup (unseen rows)\n")
+    yb = np.concatenate([bt[m]["va"]["is_fraud"].to_numpy(int) for m in BACKTEST_MONTHS])
+    pb = np.concatenate([bt[m]["p"] for m in BACKTEST_MONTHS])
+    rb = np.concatenate([predict_uncalibrated(bt[m]["bundle"], bt[m]["X_va"]) for m in BACKTEST_MONTHS])
+    L.append("**Monthly backtest, Apr-Jun pooled** (each month scored by its own model)\n")
+    L += calibration_table(yb, pb, rb)
+    L.append("")
+    jun = bt[BACKTEST_MONTHS[-1]]
+    L.append("**June only (= Fold B)**\n")
+    L += calibration_table(jun["va"]["is_fraud"].to_numpy(int), jun["p"], predict_uncalibrated(jun["bundle"], jun["X_va"]))
+    L.append("")
+
+    # ---- final model on all data ----
+    print("Final model on all labelled claims ...")
+    final = wres[chosen_w]["all_bundle"]
     final.update({
         "version": MODEL_VERSION, "trained_on": str(date.today()),
         "train_rows": len(train), "train_frauds": int(train["is_fraud"].sum()),
         "train_period": (str(train["submitted_at"].min().date()), str(train["submitted_at"].max().date())),
-        "label_cutoff_for_scoring": str(TRAIN_END.date()), "legacy_weight": final_w,
+        "label_cutoff_for_scoring": str(TRAIN_END.date()), "post_may_weight": chosen_w, "legacy_weight": 1.0,
         "check_rule": "check if p*amount - (1-p)*380 - 260 > 0; at most 40 per month, highest first",
         "library_versions": {"scikit-learn": sklearn.__version__, "lightgbm": lightgbm.__version__,
                              "pandas": pd.__version__, "numpy": np.__version__},
-        "validation": {f: {k: final_val[f]["s"][k] for k in ["net_rs", "net_rs_ci_low", "net_rs_ci_high", "pr_auc",
-                                                              "roc_auc", "checks", "fraud_caught"]} for f in FOLDS},
+        "validation": {f"{m:%Y-%m}": {k: bt[m]["s"][k] for k in ["net_rs", "net_rs_ci_low", "net_rs_ci_high", "pr_auc",
+                                                                   "roc_auc", "checks", "fraud_caught"]}
+                       for m in BACKTEST_MONTHS},
     })
     MODEL_PATH.parent.mkdir(exist_ok=True)
     joblib.dump(final, MODEL_PATH)
 
-    L.append("## 8. Final choice and why\n")
-    L.append(f"- **Model:** {MODEL_NAMES[family]}, calibrated with Platt scaling, version {MODEL_VERSION}, saved to "
-             f"`models/model.pkl` with its feature list. Trained on all {len(train):,} labelled claims "
-             f"({int(train['is_fraud'].sum())} frauds, Apr 2025 - Jun 2026); Platt fitted on "
-             f"{final['calibration_window'][0]} to {final['calibration_window'][1]}. For test claims use label cutoff "
-             "1 Jul 2026.")
-    L.append(f"- **Features ({len(final_features)}):** all of `build_features()` "
-             + (f"except {', '.join(f'`{c}`' for c in drops)}." if drops else "."))
+    sJ = jun["s"]
+    ruleJ = results[(DECIDE, "rule_e_frozen")]
+    lo_r, hi_r = paired_diff(jun["va"], sJ["ev"], ruleJ["ev"])
+    L.append("## 9. Final choice and why\n")
+    L.append(f"- **Model:** logistic regression, out-of-time Platt calibration, post-May weight {chosen_w}×, version "
+             f"{MODEL_VERSION}, saved to `models/model.pkl` with its feature list. Trained on all {len(train):,} "
+             f"labelled claims ({int(train['is_fraud'].sum())} frauds, Apr 2025 - Jun 2026). Platt fitted on "
+             "out-of-time scores for Apr, May and Jun 2026 (each from a model trained only on earlier claims). "
+             "For test claims use label cutoff 1 Jul 2026.")
+    L.append(f"- **Features ({len(F5B)}):** all of `build_features()` except `new_partner`, `partner_age_days` "
+             "(fairness), `serial_seen_before`, `p_labelled_claims` (clock risk) and `inspector_note_present` "
+             "(largely overlaps with `partner_inspected`).")
     L.append("- **Most influential inputs in the saved model:**\n")
     L += top_features(final, X_all)
     L.append("")
-    va_d = data(DECIDE, 0)[2]
-    d_rule = final_val[DECIDE]["s"]["net_rs"] - results[(DECIDE, "rule_e_frozen")]["net_rs"]
-    lo_r, hi_r = paired_diff(va_d, final_val[DECIDE]["s"]["ev"], results[(DECIDE, "rule_e_frozen")]["ev"])
-    lag_label = f"{LABEL_LAG_DAYS}-day label delay"
-    beh_label = "without partner behaviour"
-    L.append("")
     L.append("### Honest summary\n")
-    L.append(f"- **Versus doing nothing (Fold {DECIDE}):** net Rs {rs(final_val[DECIDE]['s']['net_rs'])}, 95% range "
-             f"{rs(final_val[DECIDE]['s']['net_rs_ci_low'])} to {rs(final_val[DECIDE]['s']['net_rs_ci_high'])} from "
-             f"{final_val[DECIDE]['s']['checks']} checks in one month. Small, and the range touches zero.")
-    L.append(f"- **Versus the simple rule (e) with frozen labels (Fold {DECIDE}):** model − rule = {rs(d_rule)} "
-             f"(95% range {rs(lo_r)} to {rs(hi_r)}). "
-             + ("Within the noise: the model does NOT clearly beat a one-line rule on this month. "
-                if within_noise(lo_r, hi_r) else ("Better beyond the noise. " if lo_r > 0 else "Worse beyond the noise. "))
-             + "What the model adds: a probability per claim, so it checks only when the rupees justify it (in Fold B "
-             "3 of its 5 checks were fraud vs 16 of the rule's 36 - one month, very few checks, so treat this as a "
-             "hint), reasons per claim, and a signal that does not expire - a 60-day rule on labels frozen at 1 Jul "
-             "flags nobody by September, because no newer labels arrive.")
-    L.append("- **Calibration holds on Fold B only** (Σp 21.4 vs 22 frauds; Brier better than always saying the "
-             "average). On Fold A it fails (Brier worse than the average; the 20%+ bucket predicts about 50% but "
-             "about 9% are fraud), because that model never saw post-May claims. The Platt curve is also fitted on the "
-             "model's own training rows. Treat p as a good guide, not an exact rate.")
-    L.append("- **Expect test to be weaker than Fold B.** Test labels are frozen at 1 Jul for all of Jul-Sep, so they "
-             "are 0-3 months old; in Fold B's June they were at most 1 month old. The 30-day-delay ablation shows how "
-             "sensitive the model is to label age (below), so August and September will likely score below the "
-             "Fold B figures.")
-    L.append(f"- **It depends on fresh fraud labels:** with a {LABEL_LAG_DAYS}-day label delay, Fold B net Rs falls "
-             f"from {rs(results[(DECIDE, family)]['net_rs'])} to {rs(abl[lag_label][DECIDE]['s']['net_rs'])} and PR-AUC "
-             f"from {results[(DECIDE, family)]['pr_auc']:.3f} to {abl[lag_label][DECIDE]['s']['pr_auc']:.3f} "
-             f"(all-features model, section 4; base rate {data(DECIDE, 0)[2]['is_fraud'].mean():.3f}). Kestrel should "
-             "feed investigation outcomes back monthly and refresh the model's labels.")
-    L.append(f"- **Open question:** dropping the partner-behaviour group scored better on Fold {DECIDE} "
-             f"({rs(abl[beh_label][DECIDE]['s']['net_rs'])} vs {rs(results[(DECIDE, family)]['net_rs'])}, range of the "
-             f"difference {rs(abl[beh_label][DECIDE]['lo'])} to {rs(abl[beh_label][DECIDE]['hi'])}). I kept the group: "
-             "it was not a planned simplification, the gain is one month of 22 frauds, and behaviour is the only "
-             "signal that can react to a brand-new outlet before any label exists. Revisit when more post-May labels arrive.\n")
-    L.append("## 9. What I threw away\n")
+    L.append(f"- **Monthly backtest Apr-Jun:** net Rs {rs(tot_net)} in total vs Rs 0 for doing nothing and "
+             f"{rs(tot_rule)} for rule (e) with frozen labels. By month: "
+             + ", ".join(f"{m:%b} {rs(bt[m]['s']['net_rs'])}" for m in BACKTEST_MONTHS) + ".")
+    L.append(f"- **June (= Fold B), model vs rule (e) with frozen labels:** {rs(sJ['net_rs'])} vs {rs(ruleJ['net_rs'])}; "
+             f"difference {rs(sJ['net_rs'] - ruleJ['net_rs'])} (paired 95% range {rs(lo_r)} to {rs(hi_r)}) - "
+             + ("within the noise." if within_noise(lo_r, hi_r) else ("better beyond the noise." if lo_r > 0 else "worse beyond the noise.")))
+    L.append(f"- **Calibration is now fully out-of-time.** Pooled backtest: Σp {pb.sum():.1f} vs {int(yb.sum())} "
+             f"actual frauds; June: Σp {jun['p'].sum():.1f} vs {int(jun['va']['is_fraud'].sum())}.")
+    L.append("- **Expect test to be weaker than June.** Test labels are frozen at 1 Jul for all of Jul-Sep (0-3 "
+             "months old), and Step 5's 30-day-delay ablation showed the model is very sensitive to label age. "
+             "Kestrel should feed investigation outcomes back monthly.")
+    a_f, b_f = final["members"][0]["platt"]
+    recent_rows = (train["submitted_at"] >= BACKTEST_MONTHS[0]).to_numpy()
+    p_recent = predict_proba(final, X_all.loc[recent_rows])
+    ev_recent = expected_rs(p_recent, train.loc[recent_rows, "claim_amount_inr"])
+    raw_recent = raw_logit(final["members"][0]["pipeline"], X_all.loc[recent_rows, final["features"]])
+    L.append(f"- **Problem: the out-of-time calibration is too flat to drive the check rule.** The saved model's Platt "
+             f"slope is {a_f:.2f}. On the Apr-Jun 2026 claims, its raw scores run up to {raw_recent.max():.1f} on the "
+             f"log-odds scale (0 = even odds), yet calibrated p only reaches {p_recent.max():.1%}, and only "
+             f"{int((ev_recent > 0).sum())} of those {int(recent_rows.sum()):,} claims would pass the check rule. "
+             "Cause: of the 3 calibration months, May is scored by a model trained before May, which ranks May "
+             "upside down (section 8.3: ROC-AUC 0.227), so the fitted curve flattens. The June table above shows the "
+             "cost: claims given 5-10% were fraud 9 times in 17. Ranking (PR-AUC) is unaffected; only the size of p "
+             "and so the check decision suffer. This is the price of a fully out-of-time curve straight after a regime "
+             "change. The saved curve is frozen, so test scoring will stay this flat. It is expected to sharpen only "
+             "when the model is retrained and recalibrated with July+ labels (leaving May out of the calibration "
+             "months alone would raise the slope to about 0.5). "
+             "Options are listed in DECISIONS.md; not changed here because the 5b choices were fixed in advance.")
+    L.append("- **Behaviour direction only partly fixed by weighting:** with 5×, claims 30d + 90d together and the "
+             "near-threshold share point the right way (the pre-written rule), but `p_claims_30d` on its own is "
+             "still negative - it overlaps heavily with `p_claims_90d`.")
+    L.append("- **Label-history signs:** `p_past_frauds` gets a negative sign while `p_fraud_rate_smoothed` and "
+             "`p_recent_frauds` are positive. They are strongly correlated, so read them as one group; plain-English "
+             "reasons (Step 9) should explain them together, not one by one.")
+    L.append("- **Everything rests on few frauds** (22 in June, 45 in Apr-Jun). Treat every rupee figure as a range.\n")
+
+    L.append("## 10. What I threw away\n")
     L.append("- Accuracy as a target: every model here scores about the same accuracy as checking nothing.")
     L.append("- Ranking by probability alone (always 40 checks): compare the last column of the results tables.")
     L.append("- Isotonic calibration: with ~30 frauds per calibration window it would make a jagged step function.")
-    L.append("- Out-of-time calibration with refit (my first design, section 7): its helper model never saw a "
-             "post-May claim, so the curve went flat and almost nothing was ever worth checking.")
+    L.append("- Step 5's first calibration (out-of-time with one helper and refit): curve went flat (section 7).")
+    L.append("- Step 5's in-sample calibration: replaced in 5b by out-of-time monthly calibration for method "
+             "cleanliness, although it scored better on Fold B (section 8.1).")
     L.append("- A random train/validation split: forbidden (time order matters; the policy changed in May 2026).")
     L.append("- LightGBM: not better beyond the noise on Fold B (section 3), and harder to explain.")
-    L.append(f"- Features: {', '.join(f'`{c}`' for c in drops) if drops else 'none'} (section 6).")
+    L.append("- Features: `new_partner`, `partner_age_days`, `serial_seen_before`, `p_labelled_claims` (section 6), "
+             "`inspector_note_present` (5b).")
     L.append("- Down-weighting legacy Zoho rows: no clear gain (section 4).")
-    L.append("- My first selection rule, which weighed Fold A and Fold B equally: it picked LightGBM and a feature "
-             "set on the strength of Fold A, where every model is worse than random after May. Replaced by "
-             "\"Fold B decides\" after seeing that. This was a choice made on validation results, so Fold B numbers "
-             "are somewhat optimistic; the test set was never used.")
+    L.append(f"- Post-May weights not chosen: {', '.join(f'{w}×' for w in POST_MAY_WEIGHTS if w != chosen_w)} (section 8.2).")
+    L.append("- My first Step 5 selection rule, which weighed Fold A and Fold B equally (see DECISIONS.md). Fold B "
+             "was used for design choices, so its numbers are somewhat optimistic; the test set was never used.")
 
     REPORT.write_text(mask_text("\n".join(L)) + "\n", encoding="utf-8")
     print(f"Wrote {REPORT} and {MODEL_PATH}")
-    print(f"Family={family}, drops={drops}, legacy_w={final_w}")
-    for f in FOLDS:
-        print(f, {k: round(final_val[f]['s'][k], 3) for k in ['net_rs', 'net_rs_ci_low', 'net_rs_ci_high', 'pr_auc']})
-
+    print(f"5b: post-May weight={chosen_w}, features={len(F5B)}, backtest total net={tot_net:.0f}")
+    for m in BACKTEST_MONTHS:
+        print(f"{m:%Y-%m}", {k: round(float(bt[m]['s'][k]), 3) for k in ['net_rs', 'pr_auc', 'checks', 'fraud_caught']})
 
 if __name__ == "__main__":
     main()
