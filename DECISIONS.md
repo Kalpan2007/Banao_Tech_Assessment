@@ -506,3 +506,48 @@ unaffected. Model version 1.2.0.
   across the May onset, so it may exaggerate the Aug-Sep drop.
 - **policy_whatif.md:** added the evidence that 95 of 105 pre-May frauds were marked partner-inspected.
 - Verifier round 2 (Steps 5c-7): all PASS; numbers unchanged.
+
+---
+
+## 2026-12-09 23:01 - Steps 8-9: API and screen
+
+**Built.**
+- `app/main.py` (FastAPI): POST /score, GET /meta, GET /health, and GET / serving the committed `frontend/dist`.
+- `frontend/`: React 18 + Vite 5 + Tailwind 3, plain JavaScript, exact versions pinned.
+- `tests/test_api.py`: 12 tests; 33 tests pass in total.
+
+**Decisions.**
+- **Same features as the model.** The API builds a one-row claim frame and calls `build_features()`. For 20 test
+  claims its probability equals predictions.csv to 6 decimals (tested).
+- **History at startup.**
+  - `clean.history_from_raw(data_dir)` builds partner history straight from the raw pack in memory, so no
+    data/clean is needed. clean.py was refactored to share `build_history()`; the rebuilt clean files are
+    byte-identical.
+  - **No pack:** the app still starts. Partner-history inputs are set to an "average outlet" (in the model's own
+    scaled space, so they contribute nothing), and every response warns that full scoring needs the pack.
+  - **Unknown partner:** treated as a new outlet with zero history (which is what the features mean), with a
+    warning. Outlet-history reasons are hidden, because "filed 0 claims" would only reflect missing data.
+- **Committed vs never committed.**
+  - Committed: `app/catalogue.csv` (the 21 products: SKU, family, list price, warranty), as Kalpan allowed.
+  - Never committed: partner and claim data.
+  - Demo claims use fake partners (DEMO-01/02/03).
+- **Reasons come from the model, with no LLM.**
+  - Each input's contribution is coefficient × (scaled value − its training average). Inputs are grouped into 12
+    plain reasons (outlet fraud record, outlet claim volume, outlet claim mix, auto-approval, amount vs list price,
+    inspection/photo, customer history, warranty timing, product, partner type, serial format, description).
+  - Shown: up to 3 groups that push risk up and at most 1 that pushes it down, each above 0.10 in log-odds.
+  - A reason is dropped when its sentence would contradict the model. For example, "lower fraud rate" is not shown
+    for a product whose rate is within 10% of the average.
+  - Overlapping inputs, such as the label-history features with opposite signs, are explained together, so they
+    never produce two contradictory sentences.
+  - The aggregates needed for the wording are stored in model.pkl under `explain`: average inputs, typical outlet
+    activity, fraud rates by product and partner type. Not retrained: predictions.csv and model.md are
+    byte-identical.
+- **Risk band:** low < 5% ≤ medium < 20% ≤ high. **Decision:** the expected-rupee rule, shown with the full
+  calculation. A low-band claim can still be "check" when it is large; the screen explains this.
+- **Finding from the demos.** Without an outlet's history the model is rarely confident: its strongest signals are
+  outlet-level. A small near-threshold claim from an unknown outlet reaches about 6%. So the "Red flags" demo is a
+  large claim (Rs 16,900, 96% of list price, 5 earlier claims, no photo or inspection): p is 5.5%, but the check
+  pays (+Rs 316).
+- **Friendly 422s** for missing fields, negative numbers, a bad Y/N value, bad dates, an unknown SKU, and blank
+  form values.

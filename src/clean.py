@@ -47,9 +47,9 @@ def md5_of(path: Path) -> str:
     return hashlib.md5(path.read_bytes()).hexdigest()
 
 
-def find_data_file(name: str) -> Path:
+def find_data_file(name: str, data_dir: Path = DATA_DIR) -> Path:
     """Return data/<name> after checking its MD5 against the original pack. Fails loudly on any change."""
-    path = DATA_DIR / name
+    path = Path(data_dir) / name
     if not path.exists():
         raise FileNotFoundError(f"Missing raw file {path}. Restore it from data/raw_backup/.")
     if name in RAW_MD5 and md5_of(path) != RAW_MD5[name]:
@@ -66,13 +66,33 @@ def log(step: str, before: int, after: int) -> None:
 # ---------------------------------------------------------------------------
 # Cleaning steps - each one is a small function that takes and returns a DataFrame
 # ---------------------------------------------------------------------------
-def load_raw() -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame, pd.DataFrame]:
+def load_raw(data_dir: Path = DATA_DIR) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame, pd.DataFrame]:
     """Read the four CSVs. Everything is read as text first; we convert types ourselves."""
-    train = pd.read_csv(find_data_file("train.csv"), dtype=str, keep_default_na=False)
-    test = pd.read_csv(find_data_file("test_unlabelled.csv"), dtype=str, keep_default_na=False)
-    partners = pd.read_csv(find_data_file("partners.csv"), dtype=str, keep_default_na=False)
-    products = pd.read_csv(find_data_file("products.csv"), dtype=str, keep_default_na=False)
-    return train, test, partners, products
+    def read(name):
+        return pd.read_csv(find_data_file(name, data_dir), dtype=str, keep_default_na=False)
+    return read("train.csv"), read("test_unlabelled.csv"), read("partners.csv"), read("products.csv")
+
+
+def build_history(train_deduped: pd.DataFrame, test_joined: pd.DataFrame, partners: pd.DataFrame,
+                  products: pd.DataFrame) -> pd.DataFrame:
+    """
+    Claim history for Step 4 features: EVERY submitted claim we know about (train incl. undecided + test).
+    train_deduped = raw train after tidy_types + dedupe_resubmissions (undecided rows still in, is_fraud text).
+    Undecided and test claims get is_fraud = NaN: they count as partner activity, never as labels.
+    Used by main() below and by the API (app/main.py), so both build history the same way.
+    """
+    train_all = train_deduped.copy()
+    train_all["is_fraud"] = pd.to_numeric(train_all["is_fraud"].str.strip().replace("", None), errors="coerce")
+    train_all = join_lookups(add_legacy_flag(train_all), partners, products)
+    return pd.concat([train_all, test_joined.assign(is_fraud=np.nan)], ignore_index=True).sort_values("submitted_at")
+
+
+def history_from_raw(data_dir: Path = DATA_DIR) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """(history, partners) built straight from the raw pack in data_dir - no data/clean needed."""
+    train, test, partners, products = load_raw(data_dir)
+    train = dedupe_resubmissions(tidy_types(train))
+    test = join_lookups(add_legacy_flag(dedupe_resubmissions(tidy_types(test))), partners, products)
+    return build_history(train, test, partners, products), partners
 
 
 def normalise_serial(serial: pd.Series) -> pd.Series:
@@ -200,11 +220,7 @@ def main() -> None:
     n = len(test); test = add_legacy_flag(test); log("add is_legacy flag", n, len(test))
     n = len(test); test = join_lookups(test, partners, products); log("join partners + products", n, len(test))
 
-    # Claim history for Step 4 features: EVERY submitted claim we know about (train incl. undecided + test).
-    # Undecided and test claims have is_fraud = NaN, so they count as partner activity but never as labels.
-    train_all["is_fraud"] = pd.to_numeric(train_all["is_fraud"].str.strip().replace("", None), errors="coerce")
-    train_all = join_lookups(add_legacy_flag(train_all), partners, products)
-    history = pd.concat([train_all, test.assign(is_fraud=np.nan)], ignore_index=True).sort_values("submitted_at")
+    history = build_history(train_all, test, partners, products)
     print(f"\n  claim history (train incl. undecided + test): {len(history)} rows, "
           f"{int(history['is_fraud'].notna().sum())} with a label")
 

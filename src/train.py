@@ -933,6 +933,20 @@ def main() -> None:
 
     # ---- final model on all data (5c) ----
     print("Final model on all labelled claims ...")
+    # Aggregates the API needs to word its reasons (no claim rows, no partner IDs): the average transformed input
+    # (contributions are measured against an average claim), typical outlet activity in Apr-Jun 2026, and fraud
+    # rates by product family and partner type.
+    pipe = final["members"][0]["pipeline"]
+    recent_x = X_all.loc[(train["submitted_at"] >= BACKTEST_MONTHS[0]).to_numpy()]
+    final["explain"] = {
+        "transformed_mean": pipe["prep"].transform(X_all[F5B]).mean(axis=0).tolist(),
+        "typical_recent": {c: float(recent_x[c].median()) for c in
+                           ["p_claims_30d", "p_claims_90d", "p_small_share_90d", "p_near_threshold_share_90d",
+                            "p_no_photo_share_90d"]},
+        "overall_fraud_rate": float(train["is_fraud"].mean()),
+        "family_fraud_rate": {k: float(v) for k, v in train.groupby("family")["is_fraud"].mean().items()},
+        "partner_type_fraud_rate": {k: float(v) for k, v in train.groupby("partner_type")["is_fraud"].mean().items()},
+    }
     final.update({
         "version": MODEL_VERSION, "trained_on": str(date.today()),
         "train_rows": len(train), "train_frauds": int(train["is_fraud"].sum()),
