@@ -49,6 +49,13 @@ Read this file fully before doing anything. It is the shared context for every s
 6. Main metric: net rupees at 40 checks/month = fraud amount caught − 380 × genuine held − 260 × checks.
    Also report precision@40, recall, PR-AUC, and accuracy next to the 98.73% baseline.
 7. predictions.csv goes in the repo root: one row per test claim_id, column "score", 2,252 rows.
+8. The model outputs a fraud PROBABILITY p (0–1). That probability is what goes in predictions.csv ("score").
+   The check/no-check decision is separate: check only if p × amount − (1−p) × 380 − 260 > 0
+   (expected rupees saved by checking), then take at most 40 per month, highest expected rupees first.
+9. Frozen label cutoff: label-based features (partner fraud history) use only labels from claims submitted
+   before the evaluation period starts. Validation Apr–Jun 2026 → label_cutoff = 1 Apr 2026.
+   Test Jul–Sep 2026 → label_cutoff = 1 Jul 2026 (the newest labels we have are from 30 Jun 2026).
+   Behaviour features that need no label (claim counts, shares) may use every claim submitted before the claim.
 
 ## Tech stack (fixed — do not add anything else without asking me)
 - Language: Python 3.11+, run in a venv (python -m venv .venv)

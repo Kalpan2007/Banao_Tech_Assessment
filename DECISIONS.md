@@ -177,3 +177,77 @@ expected value is negative. Capacity is a maximum, not a target.
 - **Note for the model step:** probabilities are always > 0, so a raw probability score would always use all 40 checks.
   The model's ranking score must be signed expected rupees (P × amount − (1−P) × 380 − 260), so ≤ 0 means "don't check".
 - Verifier round 2 (Step 3): 7/7 PASS.
+
+---
+
+## 2026-12-09 17:35 - Two new rules in CLAUDE.md (before Step 4)
+
+**1. The model outputs a probability; the check decision is separate.** predictions.csv `score` = P(fraud), 0-1.
+The desk checks a claim only if `p × amount − (1−p) × 380 − 260 > 0` (expected rupees saved), at most 40 a month,
+highest expected rupees first. Why: Step 3 showed a check only pays when P(fraud) > 640 / (amount + 380), so a
+Rs 900 claim needs ~50% certainty while a Rs 15,000 claim needs ~4%. Ranking by probability alone would spend checks
+on small claims that cannot pay back. Keeping the probability as the submitted score keeps it calibrated and
+comparable; the rupee rule is applied on top (and is what metrics.evaluate() scores, since ≤ 0 = not checked).
+
+**2. Frozen label cutoff.** Label-based features use only labels of claims submitted before the evaluation period
+starts: validation Apr-Jun 2026 → 1 Apr 2026; test Jul-Sep 2026 → 1 Jul 2026. Why: when Kestrel scores a September
+claim, the newest labels it has are from 30 Jun 2026 (that is our data). If validation let an Apr-Jun claim use
+labels from May, validation would look better than real use. Behaviour features that need no label may use every
+claim submitted before the claim.
+
+## 2026-12-09 17:35 - Step 4: features
+
+**Built.** `src/features.py` with one `build_features(claims, history, label_cutoff)` → 32 columns in 3 groups
+(22 claim, 6 partner behaviour, 4 partner label history). `build_features_by_quarter()` just calls it once per
+calendar quarter with cutoff = quarter start. `src/feature_report.py` writes `reports/features.md`.
+`tests/test_features.py` (9 tests).
+
+**Decisions.**
+- **History = every submitted claim, not just labelled ones.** clean.py now also saves `data/clean/history_claims.csv`
+  (11,348 deduped train incl. 202 undecided + 2,252 test = 13,600). Undecided and test claims really were submitted,
+  so they count as partner activity; their blank label is never used as a label. train_clean / test_clean are
+  byte-identical to before (MD5 checked).
+- **Features read only from `history`, never from the batch.** So a claim gets identical features in a batch of
+  2,252 or alone through the API (tested on synthetic data and on 40 real test claims).
+- **"Before" means strictly earlier.** Behaviour: history rows with an earlier timestamp (same-minute claims don't
+  count). Labels: claim submitted before BOTH label_cutoff and the claim's own calendar day.
+- **Training rows use quarterly cutoffs** (`build_features_by_quarter`), so their label features are 0-3 months stale,
+  the same as validation and test. Tried: one cutoff for all training rows. Rejected because label features would
+  then be fresher in training than in real use.
+- **Smoothing.** Partner fraud rate = (frauds + 20 × overall rate) ÷ (decided + 20). Partner shares use 5
+  pseudo-claims at the all-partner share of the same 90 days. A partner with 1 claim and 1 fraud gets ~5%, not 100%.
+- **Bug the tests caught:** the first version took both smoothing priors (overall fraud rate, all-partner shares)
+  from every row before label_cutoff. For a claim earlier than the cutoff, that let later claims and labels into
+  the prior. Unused by the quarterly build (cutoff ≤ claim day), but build_features must be safe on its own.
+  Fixed: priors now come from rows before the claim (and before the label horizon for labels).
+- **Text.** Only `inspector_note_present` and 5 fault keyword flags are used. 0 outcome words in notes or
+  descriptions. The 7 note phrases have similar fraud rates (blank note highest), so no outcome leak.
+- **Left out:** partner_id itself (the model would memorise outlets; label history captures it with smoothing), city
+  (Step 2: explained by a few outlets), and the banned columns. `after_policy_change` is kept as a policy-regime
+  flag, not a calendar feature; it is 1 for every test claim.
+
+**Findings in features.md.**
+- Flagged as strong: `new_partner` / `partner_age_days` (May-Jun ROC 0.91 / 0.87), `p_claims_90d` (May-Jun ROC
+  0.84), `p_recent_frauds` (2+ recent frauds → 28% fraud).
+- None is leakage, but each rests on a few outlets. May-Jun fraud comes from 10 partners; the new-partner fraud from
+  8 of the 45 new partners active then.
+- Label history is strong over all train but weak in May-Jun: the old fraud outlets stopped, new ones started.
+  Behaviour features react faster.
+- Drift: `serial_seen_before` and `p_labelled_claims` grow with time (longer history), so Step 5 must check the
+  model is not using them as a clock.
+- Open question: is `customer_prior_claims` filled at submission or back-filled? 3+ → 21% fraud (small sample).
+
+**Open for Step 9 (API):** build_features needs claim history. On a clean machine data/ is absent, so the API will
+need a small partner/serial history snapshot shipped with the model. Decide then (policy §10: no raw rows in the repo).
+
+**Verifier round 1 (Step 4): 8 PASS, 1 FAIL (wording only).** Its own real-data leak check: 120/120 identical; batch vs
+single: 0 mismatches on 300 test rows; 30+ report numbers recomputed; the report regenerates byte-identical. Fixed:
+- "tests prove changing these never changes a feature" claimed too much (partner_id is the history key; city and
+  month are not tested because they are not inputs). Reworded to say exactly what is tested.
+- "label features are safe" → "no look-ahead on submission date", plus a **caveat**: the data has no label decision
+  date, so a claim submitted just before the cutoff may not have been decided by then. Validation may be slightly
+  optimistic for the label-history features. Step 5 can test a lag (e.g. cutoff − 30 days) as a sensitivity check.
+- "old fraud outlets mostly stopped" now gives its numbers (outlets with 3+ frauds before April vs their May-Jun claims).
+- The report now says the inspector note is assumed to be written at submission, and explains that "approved" /
+  "confirmed" describe the fault, not the fraud decision.
+- Verifier round 2 (Step 4): 9/9 PASS.

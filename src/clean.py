@@ -10,6 +10,8 @@ What this script does (in order):
   5. Flag legacy_zoho rows (their 0 labels may hide undecided cases, see email from Tanmay).
   6. Join partner and product details onto every claim (must not lose or add any rows).
   7. Save to data/clean/ and print row counts + fraud rates so we can sanity-check.
+     Also saves history_claims.csv: every submitted claim (train incl. undecided, plus test, is_fraud blank
+     where unknown). Step 4 uses it for partner activity counts; blank labels are never used as labels.
 
 Run:  python src/clean.py
 """
@@ -17,6 +19,7 @@ Run:  python src/clean.py
 import hashlib
 from pathlib import Path
 
+import numpy as np
 import pandas as pd
 
 # ---------------------------------------------------------------------------
@@ -186,6 +189,7 @@ def main() -> None:
     print("\nTRAIN")
     n = len(train); train = tidy_types(train); log("tidy types + normalise serial", n, len(train))
     n = len(train); train = dedupe_resubmissions(train); log("dedupe re-submitted claim_ids (keep latest)", n, len(train))
+    train_all = train.copy()  # keeps undecided claims too - used only as claim history (Step 4), never as labels
     n = len(train); train = drop_undecided(train); log("drop blank is_fraud (undecided)", n, len(train))
     n = len(train); train = add_legacy_flag(train); log("add is_legacy flag", n, len(train))
     n = len(train); train = join_lookups(train, partners, products); log("join partners + products", n, len(train))
@@ -196,10 +200,19 @@ def main() -> None:
     n = len(test); test = add_legacy_flag(test); log("add is_legacy flag", n, len(test))
     n = len(test); test = join_lookups(test, partners, products); log("join partners + products", n, len(test))
 
+    # Claim history for Step 4 features: EVERY submitted claim we know about (train incl. undecided + test).
+    # Undecided and test claims have is_fraud = NaN, so they count as partner activity but never as labels.
+    train_all["is_fraud"] = pd.to_numeric(train_all["is_fraud"].str.strip().replace("", None), errors="coerce")
+    train_all = join_lookups(add_legacy_flag(train_all), partners, products)
+    history = pd.concat([train_all, test.assign(is_fraud=np.nan)], ignore_index=True).sort_values("submitted_at")
+    print(f"\n  claim history (train incl. undecided + test): {len(history)} rows, "
+          f"{int(history['is_fraud'].notna().sum())} with a label")
+
     # Final safety checks (the script stops loudly if any of these break).
     assert train["claim_id"].is_unique and test["claim_id"].is_unique, "Duplicate claim_id after cleaning"
     assert train["is_fraud"].isin([0, 1]).all(), "Unexpected label values"
     assert len(test) == 2252, f"Test should have 2,252 rows, has {len(test)}"
+    assert history["claim_id"].is_unique, "A claim_id appears in both train and test"
 
     print(f"\n  re-submitted claims kept (resubmission_count > 0): "
           f"train {int((train['resubmission_count'] > 0).sum())}, test {int((test['resubmission_count'] > 0).sum())}")
@@ -210,6 +223,7 @@ def main() -> None:
     CLEAN_DIR.mkdir(parents=True, exist_ok=True)
     train.to_csv(CLEAN_DIR / "train_clean.csv", index=False)
     test.to_csv(CLEAN_DIR / "test_clean.csv", index=False)
+    history.to_csv(CLEAN_DIR / "history_claims.csv", index=False)
     print(f"\nSaved {CLEAN_DIR / 'train_clean.csv'} and {CLEAN_DIR / 'test_clean.csv'}")
 
 
