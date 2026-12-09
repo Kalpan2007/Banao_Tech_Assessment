@@ -424,3 +424,85 @@ Step 9 reasons should explain the label-history group as one.
 - **(d)** Section 8.1 now says out-of-time calibration was chosen for method cleanliness and scores worse on Fold B.
 - Also explained why Fold A PR-AUC is the same for every weight (no post-May rows in Fold A training).
 - Verifier round 2 (Step 5b): all PASS; numbers unchanged. One more sentence in 8.1 made precise (text only; model.pkl md5 unchanged).
+
+---
+
+## 2026-12-09 22:23 - Step 5c: May 2026 left out of the calibration months (POST-HOC)
+
+**Honest label: this was decided AFTER seeing the 5b results. It was not pre-registered.** Kalpan chose option (c)
+from the 5b options list.
+
+**Why.** May 2026 is the regime break. Its calibration scores come from a model trained before May, which ranks May
+upside down (ROC-AUC 0.227). That single month flattened the curve.
+
+**What stays the same.**
+- Every remaining calibration month is still scored by a model trained only on earlier claims (out-of-time).
+- Features, the 5× post-May weight and the model are unchanged, so ranking (PR-AUC, ROC-AUC) is identical to 5b.
+
+**Before / after.**
+- Saved model Platt slope: 0.21 → 0.51 (calibration months: Apr, May, Jun → Apr, Jun).
+- June backtest model slope: 0.32 → 0.80 (calibration months: Mar, Apr, May → Mar, Apr).
+- April and May backtest models are unchanged (May was not in their calibration window).
+
+**Backtest with 5c.**
+
+| Month | Checks | Frauds caught | Net Rs | 95% range |
+|---|---|---|---|---|
+| Apr | 9 | 2 | +9,296 | (unchanged) |
+| May | 5 | 0 | -3,200 | (unchanged) |
+| Jun | 6 | 5 | +7,549 | +1,721 to +15,568 (5b: 0 checks) |
+| **Total** | 20 | 7 | **+13,645** | (5b +6,096) |
+
+- Rule (e) with frozen labels: -11,242 total.
+- June vs rule (e) frozen: +2,630, within the noise (-5,603 to +9,374).
+
+**Caveat that must travel with these numbers.** The change was chosen after looking at June, so June's +7,549 is
+optimistic: June is no longer a clean out-of-sample test of the calibration. The ranking result (PR-AUC 0.446) is
+unaffected. Model version 1.2.0.
+
+## 2026-12-09 22:30 - Steps 6-7: predictions and evidence reports
+
+**Built.**
+- `src/predict.py` → `predictions.csv`: 2,252 rows, calibrated p, in sample_submission's order.
+  - Format checks run in the script, and `tests/test_predictions.py` repeats them; 21 tests pass.
+  - Labels: build_features uses cutoff 1 Jul 2026, and as a second lock every history label on/after 1 Jul is blanked.
+  - Behaviour features may use earlier test claims, which is what Kestrel would know on the day.
+- `src/evaluate.py` → reports/evaluation.md, outlets.md, policy_whatif.md, expected_score.md.
+  - It reads the out-of-time backtest scores that train.py writes to data/clean/backtest_predictions.csv (gitignored).
+
+**Choices.**
+- **Evidence = the monthly backtest** (Apr, May, Jun 2026, each scored by a model trained before that month).
+  It is the closest thing to live use. Fold A is not used here because its one model goes stale over 3 months.
+- **PR-AUC is computed on the probability.** metrics.evaluate computes it on whatever score it ranks by, here
+  expected rupees, which gave different numbers (0.200 vs 0.282 in April). Caught and fixed before the verifier ran.
+- **Outlet view uses labelled May-Jun claims,** plus Jul-Sep claim counts and average predicted p per outlet, so Ritu
+  sees who is still active. All IDs are masked.
+- **Policy page is framed as exposure only.** Before May the inspection was signed off by the partner itself, so we
+  cannot claim inspection would have caught these frauds.
+- **Expected score.**
+  - Stand-in for test: June's claims scored at label ages of 0, 30 and 60 days, pooled.
+  - Result: PR-AUC 0.22 (95% range 0.09-0.38), ROC-AUC 0.75 (0.63-0.85).
+  - By label age: PR-AUC 0.45 (fresh, like July) → 0.14 (+30 days) → 0.11 (+60 days).
+
+**Key numbers.**
+- Backtest net: +Rs 13,645 (range -5,209 to +48,489), from 20 checks with 7 frauds caught.
+- 13 of 20 checks were genuine; 38 of 45 frauds were missed.
+- Top 40 per month instead: -Rs 36,162.
+- 10 outlets explain 100% of post-May fraud Rs. Of the 45 new outlets active after May, 8 had a confirmed fraudulent claim.
+- 73.4% of post-May fraud Rs was in auto-approved claims. Rs 1,900-1,999 fraud rate: 8.7% after May vs 0% before.
+- predictions.csv: Σp = 92.4 expected frauds (4.1%). The May-Jun fraud rate would suggest about 57.
+
+**Verifier round 1 (Steps 5c-7): 6 PASS, 2 FAIL (wording only). Every number recalculated and nothing leaked. Fixed:**
+- **evaluation.md:** "Most May outlets caught in June" was overstated. Now computed: 3 of 6 outlets had June frauds
+  caught (5 of their 16), one had June frauds all missed, and two filed no June fraud.
+  "10 small claims" now says how many were under Rs 2,000.
+- **outlets.md left out the evidence FOR Ritu's view.** 8 of 10 fraud outlets were new: 18% of new outlets vs under
+  1% of older ones. It now says both halves: newness is a real risk marker after May, but most new outlets had no
+  fraud, so a blanket rule would mostly hold honest partners.
+  - The advice now separates repeat-fraud outlets from single-fraud ones (weaker evidence).
+  - "Not spread across the network" is now limited to confirmed frauds.
+- **expected_score.md:** the expected-fraud sentence pointed the wrong way. Σp 92.4 is ABOVE the ~57 the recent
+  rate implies, so the post-hoc curve may be over-confident on test. Also added: the staleness replay ages labels
+  across the May onset, so it may exaggerate the Aug-Sep drop.
+- **policy_whatif.md:** added the evidence that 95 of 105 pre-May frauds were marked partner-inspected.
+- Verifier round 2 (Steps 5c-7): all PASS; numbers unchanged.

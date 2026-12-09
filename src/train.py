@@ -50,7 +50,7 @@ CLEAN = ROOT / "data" / "clean"
 MODEL_PATH = ROOT / "models" / "model.pkl"
 REPORT = ROOT / "reports" / "model.md"
 
-MODEL_VERSION = "1.1.0"   # 1.0.0 = Step 5; 1.1.0 = Step 5b
+MODEL_VERSION = "1.2.0"   # 1.0.0 = Step 5; 1.1.0 = Step 5b; 1.2.0 = Step 5c (May left out of calibration)
 TRAIN_END = pd.Timestamp("2026-07-01")        # all labelled claims are before this; also the test label cutoff
 FOLDS = {                                     # name -> (validation start = label cutoff, validation end)
     "A": (pd.Timestamp("2026-04-01"), pd.Timestamp("2026-07-01")),
@@ -79,6 +79,10 @@ STEP5B_FEATURES = [c for c in FEATURE_COLUMNS if c not in
                     "inspector_note_present")]                                                   # 5b drop
 POST_MAY_WEIGHTS = [1, 3, 5]
 BACKTEST_MONTHS = [pd.Timestamp("2026-04-01"), pd.Timestamp("2026-05-01"), pd.Timestamp("2026-06-01")]
+# Step 5c (post-hoc, see DECISIONS.md): May 2026 is the regime-break month. A model trained before May ranks May
+# upside down, so its scores flatten the calibration curve. It is left out of the calibration months.
+CALIBRATION_EXCLUDE = (pd.Timestamp("2026-05-01"),)
+BACKTEST_PATH = CLEAN / "backtest_predictions.csv"   # out-of-time backtest scores for src/evaluate.py (gitignored)
 
 
 def without(*cols: str) -> list[str]:
@@ -156,7 +160,8 @@ def apply_platt(ab: tuple[float, float], raw: np.ndarray) -> np.ndarray:
     return 1 / (1 + np.exp(-(ab[0] * raw + ab[1])))
 
 
-def fit_model(kind, features, X, y, t, weight, window_end, calibration: str = "recent") -> dict:
+def fit_model(kind, features, X, y, t, weight, window_end, calibration: str = "recent",
+              exclude_cal_months: tuple = ()) -> dict:
     """
     Fit and calibrate one model. Returns a plain dict 'bundle' that joblib can save.
 
@@ -165,7 +170,8 @@ def fit_model(kind, features, X, y, t, weight, window_end, calibration: str = "r
     calibration="oot_monthly" (Step 5b, used for the final model): for each of the last 3 months M of the window,
         fit a helper model only on claims before M and score month M. Platt is fitted on those out-of-time scores
         only. Then the model is refitted on the whole window and the curve is applied. No score used for
-        calibration comes from a model that saw that claim.
+        calibration comes from a model that saw that claim. exclude_cal_months (Step 5c) skips listed months
+        (May 2026, the regime break); the remaining months are still out-of-time.
     calibration="recent" (Step 5, replaced in 5b): Platt fitted on the final model's own scores for the last 3
         months - in-sample, so it can be over-confident.
     calibration="oot_refit" (Step 5 first try, thrown away): fit a helper model on the window minus its last 3 months, fit
@@ -185,6 +191,8 @@ def fit_model(kind, features, X, y, t, weight, window_end, calibration: str = "r
             for k in range(CALIBRATION_MONTHS, 0, -1):
                 m_start = window_end - pd.DateOffset(months=k)
                 m_end = m_start + pd.DateOffset(months=1)
+                if m_start in exclude_cal_months:
+                    continue
                 before = (t < m_start).to_numpy()
                 month = ((t >= m_start) & (t < m_end)).to_numpy()
                 helper = make_pipeline(kind, features, seed).fit(X.loc[before, features], y[before],
@@ -198,7 +206,8 @@ def fit_model(kind, features, X, y, t, weight, window_end, calibration: str = "r
             platt = fit_platt(raw_logit(helper, X.loc[recent, features]), y[recent])
         members.append({"seed": seed, "pipeline": full, "platt": platt})
     return {"kind": kind, "features": list(features), "members": members, "calibration": calibration,
-            "calibration_window": (str(cal_start.date()), str(window_end.date()))}
+            "calibration_window": (str(cal_start.date()), str(window_end.date())),
+            "calibration_excluded_months": [str(m.date()) for m in exclude_cal_months]}
 
 
 def predict_proba(bundle: dict, X: pd.DataFrame, member: int | None = None) -> np.ndarray:
@@ -404,7 +413,8 @@ def main() -> None:
     L = ["# Model (Step 5 + 5b)\n",
          "**Read this first:** sections 1-7 are the Step 5 analysis (kept as a record; they use Step 5's in-sample "
          "calibration). Section 8 is Step 5b: out-of-time calibration, post-May weighting, monthly backtest, cost "
-         "sensitivity. Sections 9-10 describe the final saved model (5b).\n"]
+         "sensitivity. Section 8.6 is Step 5c (May left out of calibration, post-hoc). Sections 9-10 describe "
+         "the final saved model (5c, version 1.2.0).\n"]
     results, probs, bundles = {}, {}, {}
 
     # ---- 1. main comparison -------------------------------------------------------------------------------------
@@ -678,7 +688,7 @@ def main() -> None:
     X_all = build_features_by_quarter(train, history)
     y_all = train["is_fraud"].to_numpy(int)
 
-    def run5b(fold_or_month, w, calibration="oot_monthly"):
+    def run5b(fold_or_month, w, calibration="oot_monthly", exclude=()):
         """Fit the 5b model for a fold name ("A"/"B") or a backtest month start; return (bundle, va, X_va, p)."""
         if isinstance(fold_or_month, str):
             tr, X_tr, va, X_va = data(fold_or_month, 0)
@@ -691,12 +701,12 @@ def main() -> None:
             tr, X_tr, va, X_va = cache[key]
             end_ = m
         b = fit_model("lr", F5B, X_tr, tr["is_fraud"].to_numpy(int), tr["submitted_at"],
-                      post_may_weight(tr, w), end_, calibration)
+                      post_may_weight(tr, w), end_, calibration, exclude)
         return b, va, X_va, predict_proba(b, X_va)
 
-    def fit_all(w):
+    def fit_all(w, exclude=()):
         return fit_model("lr", F5B, X_all, y_all, train["submitted_at"], post_may_weight(train, w), TRAIN_END,
-                         "oot_monthly")
+                         "oot_monthly", exclude)
 
     L.append("## 8. Step 5b: what changed and why\n")
     L.append("Sections 1-7 are the Step 5 analysis, kept as a record (they use the Step 5 in-sample calibration). "
@@ -861,9 +871,68 @@ def main() -> None:
     L += calibration_table(jun["va"]["is_fraud"].to_numpy(int), jun["p"], predict_uncalibrated(jun["bundle"], jun["X_va"]))
     L.append("")
 
-    # ---- final model on all data ----
+    # ---- 8.6 Step 5c: May left out of the calibration months (post-hoc) ----
+    print("Step 5c ...")
+    L.append("### 8.6 Step 5c: May 2026 left out of the calibration months (a post-hoc change)\n")
+    L.append("**Honest label: this change was made after seeing the 5b results**, so it is not pre-registered. "
+             "Reason: May 2026 is the month the pattern broke. Its calibration scores come from a model trained "
+             "before May, which ranks May upside down (ROC-AUC 0.227), and that one month flattened the whole curve. "
+             "Every remaining calibration month is still scored by a model trained only on earlier claims. "
+             "Everything else (features, 5× post-May weight, model) is unchanged, so ranking (PR-AUC, ROC-AUC) is "
+             "identical to 5b; only the probabilities and therefore the check decisions change.\n")
+    final_5b = wres[chosen_w]["all_bundle"]
+    final = fit_all(chosen_w, CALIBRATION_EXCLUDE)
+    bt5c = {}
+    for m in BACKTEST_MONTHS:
+        b, va, X_va, p = run5b(m, chosen_w, exclude=CALIBRATION_EXCLUDE)
+        bt5c[m] = dict(bundle=b, va=va, X_va=X_va, p=p, s=score(va, p), rule=bt[m]["rule"])
+    L.append("| Model | Calibration months used | Platt slope before (5b) | Platt slope after (5c) |")
+    L.append("|---|---|---|---|")
+    for m in BACKTEST_MONTHS:
+        used = [f"{(m - pd.DateOffset(months=k)):%b}" for k in range(CALIBRATION_MONTHS, 0, -1)
+                if (m - pd.DateOffset(months=k)) not in CALIBRATION_EXCLUDE]
+        L.append(f"| Backtest {m:%b %Y} | {', '.join(used)} | {bt[m]['bundle']['members'][0]['platt'][0]:.2f} "
+                 f"| {bt5c[m]['bundle']['members'][0]['platt'][0]:.2f} |")
+    L.append(f"| **Saved model (all data)** | Apr, Jun | {final_5b['members'][0]['platt'][0]:.2f} "
+             f"| **{final['members'][0]['platt'][0]:.2f}** |")
+    L.append("\nOnly models whose calibration window contains May change (June's backtest model and the saved model).\n")
+    L.append("**Monthly backtest with the 5c calibration**\n")
+    L.append("| Month | Claims | Frauds (Rs) | PR-AUC | Checks | Frauds caught (Rs) | Genuine held | Net Rs (95% range) "
+             "| 5b net Rs (checks) | Rule (e), frozen labels: net Rs (checks) |")
+    L.append("|---|---|---|---|---|---|---|---|---|---|")
+    for m in BACKTEST_MONTHS:
+        r, va = bt5c[m], bt5c[m]["va"]
+        L.append(f"| {m:%b %Y} | {len(va):,} | {int(va['is_fraud'].sum())} (Rs "
+                 f"{rs(va.loc[va['is_fraud'] == 1, 'claim_amount_inr'].sum())}) | {r['s']['pr_auc']:.3f} "
+                 f"| {r['s']['checks']} | {r['s']['fraud_caught']} (Rs {rs(r['s']['fraud_rs_caught'])}) "
+                 f"| {r['s']['genuine_held']} | {rs(r['s']['net_rs'])} ({rs(r['s']['net_rs_ci_low'])} to "
+                 f"{rs(r['s']['net_rs_ci_high'])}) | {rs(bt[m]['s']['net_rs'])} ({bt[m]['s']['checks']}) "
+                 f"| {rs(r['rule']['net_rs'])} ({r['rule']['checks']}) |")
+    tot5c = sum(bt5c[m]["s"]["net_rs"] for m in BACKTEST_MONTHS)
+    L.append(f"| **Apr-Jun total** | | | | {sum(bt5c[m]['s']['checks'] for m in BACKTEST_MONTHS)} "
+             f"| {sum(bt5c[m]['s']['fraud_caught'] for m in BACKTEST_MONTHS)} "
+             f"| {sum(bt5c[m]['s']['genuine_held'] for m in BACKTEST_MONTHS)} | **{rs(tot5c)}** | {rs(tot_net)} "
+             f"| {rs(tot_rule)} |")
+    y5 = np.concatenate([bt5c[m]["va"]["is_fraud"].to_numpy(int) for m in BACKTEST_MONTHS])
+    p5 = np.concatenate([bt5c[m]["p"] for m in BACKTEST_MONTHS])
+    r5 = np.concatenate([predict_uncalibrated(bt5c[m]["bundle"], bt5c[m]["X_va"]) for m in BACKTEST_MONTHS])
+    L.append("\n**Calibration with 5c, Apr-Jun pooled (unseen rows)**\n")
+    L += calibration_table(y5, p5, r5)
+    L.append("")
+
+    # Out-of-time backtest scores for src/evaluate.py (data/ is gitignored).
+    rows = []
+    for m in BACKTEST_MONTHS:
+        r = bt5c[m]
+        part = r["X_va"][F5B].copy()
+        part.insert(0, "p", r["p"])
+        part.insert(0, "month", f"{m:%Y-%m}")
+        part.insert(0, "claim_id", r["va"]["claim_id"].to_numpy())
+        rows.append(part)
+    pd.concat(rows).to_csv(BACKTEST_PATH, index=False)
+
+    # ---- final model on all data (5c) ----
     print("Final model on all labelled claims ...")
-    final = wres[chosen_w]["all_bundle"]
     final.update({
         "version": MODEL_VERSION, "trained_on": str(date.today()),
         "train_rows": len(train), "train_frauds": int(train["is_fraud"].sum()),
@@ -872,22 +941,26 @@ def main() -> None:
         "check_rule": "check if p*amount - (1-p)*380 - 260 > 0; at most 40 per month, highest first",
         "library_versions": {"scikit-learn": sklearn.__version__, "lightgbm": lightgbm.__version__,
                              "pandas": pd.__version__, "numpy": np.__version__},
-        "validation": {f"{m:%Y-%m}": {k: bt[m]["s"][k] for k in ["net_rs", "net_rs_ci_low", "net_rs_ci_high", "pr_auc",
-                                                                   "roc_auc", "checks", "fraud_caught"]}
+        "validation": {f"{m:%Y-%m}": {k: bt5c[m]["s"][k] for k in ["net_rs", "net_rs_ci_low", "net_rs_ci_high",
+                                                                     "pr_auc", "roc_auc", "checks", "fraud_caught"]}
                        for m in BACKTEST_MONTHS},
     })
     MODEL_PATH.parent.mkdir(exist_ok=True)
     joblib.dump(final, MODEL_PATH)
 
+    jun = bt5c[BACKTEST_MONTHS[-1]]
     sJ = jun["s"]
     ruleJ = results[(DECIDE, "rule_e_frozen")]
     lo_r, hi_r = paired_diff(jun["va"], sJ["ev"], ruleJ["ev"])
+    a_f = final["members"][0]["platt"][0]
+    recent_rows = (train["submitted_at"] >= BACKTEST_MONTHS[0]).to_numpy()
+    p_recent = predict_proba(final, X_all.loc[recent_rows])
+    ev_recent = expected_rs(p_recent, train.loc[recent_rows, "claim_amount_inr"])
     L.append("## 9. Final choice and why\n")
-    L.append(f"- **Model:** logistic regression, out-of-time Platt calibration, post-May weight {chosen_w}×, version "
-             f"{MODEL_VERSION}, saved to `models/model.pkl` with its feature list. Trained on all {len(train):,} "
-             f"labelled claims ({int(train['is_fraud'].sum())} frauds, Apr 2025 - Jun 2026). Platt fitted on "
-             "out-of-time scores for Apr, May and Jun 2026 (each from a model trained only on earlier claims). "
-             "For test claims use label cutoff 1 Jul 2026.")
+    L.append(f"- **Model:** logistic regression, out-of-time Platt calibration on Apr and Jun 2026 (May left out, "
+             f"Step 5c), post-May weight {chosen_w}×, version {MODEL_VERSION}, saved to `models/model.pkl` with its "
+             f"feature list. Trained on all {len(train):,} labelled claims ({int(train['is_fraud'].sum())} frauds, "
+             "Apr 2025 - Jun 2026). For test claims use label cutoff 1 Jul 2026.")
     L.append(f"- **Features ({len(F5B)}):** all of `build_features()` except `new_partner`, `partner_age_days` "
              "(fairness), `serial_seen_before`, `p_labelled_claims` (clock risk) and `inspector_note_present` "
              "(largely overlaps with `partner_inspected`).")
@@ -895,40 +968,27 @@ def main() -> None:
     L += top_features(final, X_all)
     L.append("")
     L.append("### Honest summary\n")
-    L.append(f"- **Monthly backtest Apr-Jun:** net Rs {rs(tot_net)} in total vs Rs 0 for doing nothing and "
+    L.append(f"- **Monthly backtest Apr-Jun (5c):** net Rs {rs(tot5c)} in total vs Rs 0 for doing nothing and "
              f"{rs(tot_rule)} for rule (e) with frozen labels. By month: "
-             + ", ".join(f"{m:%b} {rs(bt[m]['s']['net_rs'])}" for m in BACKTEST_MONTHS) + ".")
+             + ", ".join(f"{m:%b} {rs(bt5c[m]['s']['net_rs'])} ({bt5c[m]['s']['checks']} checks, "
+                         f"{bt5c[m]['s']['fraud_caught']} caught)" for m in BACKTEST_MONTHS) + ".")
     L.append(f"- **June (= Fold B), model vs rule (e) with frozen labels:** {rs(sJ['net_rs'])} vs {rs(ruleJ['net_rs'])}; "
              f"difference {rs(sJ['net_rs'] - ruleJ['net_rs'])} (paired 95% range {rs(lo_r)} to {rs(hi_r)}) - "
              + ("within the noise." if within_noise(lo_r, hi_r) else ("better beyond the noise." if lo_r > 0 else "worse beyond the noise.")))
-    L.append(f"- **Calibration is now fully out-of-time.** Pooled backtest: Σp {pb.sum():.1f} vs {int(yb.sum())} "
-             f"actual frauds; June: Σp {jun['p'].sum():.1f} vs {int(jun['va']['is_fraud'].sum())}.")
+    L.append(f"- **Calibration:** out-of-time, May left out (post-hoc). Saved model slope {a_f:.2f} (5b: "
+             f"{final_5b['members'][0]['platt'][0]:.2f}); on Apr-Jun 2026 claims its p reaches {p_recent.max():.1%} "
+             f"and {int((ev_recent > 0).sum())} of {int(recent_rows.sum()):,} claims would pass the check rule "
+             "(in-sample illustration only). Pooled backtest Σp "
+             f"{p5.sum():.1f} vs {int(y5.sum())} actual frauds.")
     L.append("- **Expect test to be weaker than June.** Test labels are frozen at 1 Jul for all of Jul-Sep (0-3 "
              "months old), and Step 5's 30-day-delay ablation showed the model is very sensitive to label age. "
              "Kestrel should feed investigation outcomes back monthly.")
-    a_f, b_f = final["members"][0]["platt"]
-    recent_rows = (train["submitted_at"] >= BACKTEST_MONTHS[0]).to_numpy()
-    p_recent = predict_proba(final, X_all.loc[recent_rows])
-    ev_recent = expected_rs(p_recent, train.loc[recent_rows, "claim_amount_inr"])
-    raw_recent = raw_logit(final["members"][0]["pipeline"], X_all.loc[recent_rows, final["features"]])
-    L.append(f"- **Problem: the out-of-time calibration is too flat to drive the check rule.** The saved model's Platt "
-             f"slope is {a_f:.2f}. On the Apr-Jun 2026 claims, its raw scores run up to {raw_recent.max():.1f} on the "
-             f"log-odds scale (0 = even odds), yet calibrated p only reaches {p_recent.max():.1%}, and only "
-             f"{int((ev_recent > 0).sum())} of those {int(recent_rows.sum()):,} claims would pass the check rule. "
-             "Cause: of the 3 calibration months, May is scored by a model trained before May, which ranks May "
-             "upside down (section 8.3: ROC-AUC 0.227), so the fitted curve flattens. The June table above shows the "
-             "cost: claims given 5-10% were fraud 9 times in 17. Ranking (PR-AUC) is unaffected; only the size of p "
-             "and so the check decision suffer. This is the price of a fully out-of-time curve straight after a regime "
-             "change. The saved curve is frozen, so test scoring will stay this flat. It is expected to sharpen only "
-             "when the model is retrained and recalibrated with July+ labels (leaving May out of the calibration "
-             "months alone would raise the slope to about 0.5). "
-             "Options are listed in DECISIONS.md; not changed here because the 5b choices were fixed in advance.")
     L.append("- **Behaviour direction only partly fixed by weighting:** with 5×, claims 30d + 90d together and the "
              "near-threshold share point the right way (the pre-written rule), but `p_claims_30d` on its own is "
              "still negative - it overlaps heavily with `p_claims_90d`.")
-    L.append("- **Label-history signs:** `p_past_frauds` gets a negative sign while `p_fraud_rate_smoothed` and "
-             "`p_recent_frauds` are positive. They are strongly correlated, so read them as one group; plain-English "
-             "reasons (Step 9) should explain them together, not one by one.")
+    L.append("- **Label-history signs:** the label-history features are strongly correlated and can take opposite "
+             "signs (see the table above); read them as one group. Plain-English reasons (Step 9) should explain them "
+             "together, not one by one.")
     L.append("- **Everything rests on few frauds** (22 in June, 45 in Apr-Jun). Treat every rupee figure as a range.\n")
 
     L.append("## 10. What I threw away\n")
@@ -938,6 +998,8 @@ def main() -> None:
     L.append("- Step 5's first calibration (out-of-time with one helper and refit): curve went flat (section 7).")
     L.append("- Step 5's in-sample calibration: replaced in 5b by out-of-time monthly calibration for method "
              "cleanliness, although it scored better on Fold B (section 8.1).")
+    L.append("- 5b's calibration including May: too flat (slope "
+             f"{final_5b['members'][0]['platt'][0]:.2f}); May left out in 5c (section 8.6, post-hoc).")
     L.append("- A random train/validation split: forbidden (time order matters; the policy changed in May 2026).")
     L.append("- LightGBM: not better beyond the noise on Fold B (section 3), and harder to explain.")
     L.append("- Features: `new_partner`, `partner_age_days`, `serial_seen_before`, `p_labelled_claims` (section 6), "
@@ -949,9 +1011,10 @@ def main() -> None:
 
     REPORT.write_text(mask_text("\n".join(L)) + "\n", encoding="utf-8")
     print(f"Wrote {REPORT} and {MODEL_PATH}")
-    print(f"5b: post-May weight={chosen_w}, features={len(F5B)}, backtest total net={tot_net:.0f}")
+    print(f"5c: post-May weight={chosen_w}, features={len(F5B)}, slope {final_5b['members'][0]['platt'][0]:.2f} -> "
+          f"{final['members'][0]['platt'][0]:.2f}, backtest total net={tot5c:.0f} (5b {tot_net:.0f})")
     for m in BACKTEST_MONTHS:
-        print(f"{m:%Y-%m}", {k: round(float(bt[m]['s'][k]), 3) for k in ['net_rs', 'pr_auc', 'checks', 'fraud_caught']})
+        print(f"{m:%Y-%m}", {k: round(float(bt5c[m]['s'][k]), 3) for k in ['net_rs', 'pr_auc', 'checks', 'fraud_caught']})
 
 if __name__ == "__main__":
     main()

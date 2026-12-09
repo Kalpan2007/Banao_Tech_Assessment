@@ -1,6 +1,6 @@
 # Model (Step 5 + 5b)
 
-**Read this first:** sections 1-7 are the Step 5 analysis (kept as a record; they use Step 5's in-sample calibration). Section 8 is Step 5b: out-of-time calibration, post-May weighting, monthly backtest, cost sensitivity. Sections 9-10 describe the final saved model (5b).
+**Read this first:** sections 1-7 are the Step 5 analysis (kept as a record; they use Step 5's in-sample calibration). Section 8 is Step 5b: out-of-time calibration, post-May weighting, monthly backtest, cost sensitivity. Section 8.6 is Step 5c (May left out of calibration, post-hoc). Sections 9-10 describe the final saved model (5c, version 1.2.0).
 
 ## Setup
 
@@ -289,9 +289,46 @@ Before calibration the same model's average p was 28.7% (balanced class weights 
 
 Before calibration the same model's average p was 34.7% (balanced class weights inflate it on purpose). Brier score: uncalibrated 0.1917, calibrated 0.0279, always-say-the-average 0.0296.
 
+### 8.6 Step 5c: May 2026 left out of the calibration months (a post-hoc change)
+
+**Honest label: this change was made after seeing the 5b results**, so it is not pre-registered. Reason: May 2026 is the month the pattern broke. Its calibration scores come from a model trained before May, which ranks May upside down (ROC-AUC 0.227), and that one month flattened the whole curve. Every remaining calibration month is still scored by a model trained only on earlier claims. Everything else (features, 5× post-May weight, model) is unchanged, so ranking (PR-AUC, ROC-AUC) is identical to 5b; only the probabilities and therefore the check decisions change.
+
+| Model | Calibration months used | Platt slope before (5b) | Platt slope after (5c) |
+|---|---|---|---|
+| Backtest Apr 2026 | Jan, Feb, Mar | 1.04 | 1.04 |
+| Backtest May 2026 | Feb, Mar, Apr | 0.90 | 0.90 |
+| Backtest Jun 2026 | Mar, Apr | 0.32 | 0.80 |
+| **Saved model (all data)** | Apr, Jun | 0.21 | **0.51** |
+
+Only models whose calibration window contains May change (June's backtest model and the saved model).
+
+**Monthly backtest with the 5c calibration**
+
+| Month | Claims | Frauds (Rs) | PR-AUC | Checks | Frauds caught (Rs) | Genuine held | Net Rs (95% range) | 5b net Rs (checks) | Rule (e), frozen labels: net Rs (checks) |
+|---|---|---|---|---|---|---|---|---|---|
+| Apr 2026 | 705 | 9 (Rs 36,986) | 0.282 | 9 | 2 (Rs 14,296) | 7 | 9,296 (-6,400 to 36,549) | 9,296 (9) | 479 (9) |
+| May 2026 | 711 | 14 (Rs 21,450) | 0.013 | 5 | 0 (Rs 0) | 5 | -3,200 (-6,400 to -640) | -3,200 (5) | -16,640 (26) |
+| Jun 2026 | 720 | 22 (Rs 45,673) | 0.446 | 6 | 5 (Rs 9,489) | 1 | 7,549 (1,721 to 15,568) | 0 (0) | 4,919 (36) |
+| **Apr-Jun total** | | | | 20 | 7 | 13 | **13,645** | 6,096 | -11,242 |
+
+**Calibration with 5c, Apr-Jun pooled (unseen rows)**
+
+| Calibrated p bucket | Claims | Mean predicted p | Actual fraud rate | Frauds (actual) | Frauds expected (Σp) |
+|---|---|---|---|---|---|
+| < 0.5% | 1,339 | 0.18% | 1.64% | 22 | 2.3 |
+| 0.5-1% | 329 | 0.72% | 0.30% | 1 | 2.4 |
+| 1-2% | 222 | 1.42% | 1.35% | 3 | 3.1 |
+| 2-5% | 158 | 2.87% | 1.27% | 2 | 4.5 |
+| 5-10% | 40 | 6.76% | 7.50% | 3 | 2.7 |
+| 10-20% | 27 | 14.70% | 22.22% | 6 | 4.0 |
+| 20%+ | 21 | 44.67% | 38.10% | 8 | 9.4 |
+| **All** | 2,136 | 1.33% | 2.11% | 45 | 28.4 |
+
+Before calibration the same model's average p was 28.7% (balanced class weights inflate it on purpose). Brier score: uncalibrated 0.1431, calibrated 0.0184, always-say-the-average 0.0206.
+
 ## 9. Final choice and why
 
-- **Model:** logistic regression, out-of-time Platt calibration, post-May weight 5×, version 1.1.0, saved to `models/model.pkl` with its feature list. Trained on all 11,146 labelled claims (141 frauds, Apr 2025 - Jun 2026). Platt fitted on out-of-time scores for Apr, May and Jun 2026 (each from a model trained only on earlier claims). For test claims use label cutoff 1 Jul 2026.
+- **Model:** logistic regression, out-of-time Platt calibration on Apr and Jun 2026 (May left out, Step 5c), post-May weight 5×, version 1.2.0, saved to `models/model.pkl` with its feature list. Trained on all 11,146 labelled claims (141 frauds, Apr 2025 - Jun 2026). For test claims use label cutoff 1 Jul 2026.
 - **Features (27):** all of `build_features()` except `new_partner`, `partner_age_days` (fairness), `serial_seen_before`, `p_labelled_claims` (clock risk) and `inspector_note_present` (largely overlaps with `partner_inspected`).
 - **Most influential inputs in the saved model:**
 
@@ -312,13 +349,12 @@ Before calibration the same model's average p was 34.7% (balanced class weights 
 
 ### Honest summary
 
-- **Monthly backtest Apr-Jun:** net Rs 6,096 in total vs Rs 0 for doing nothing and -11,242 for rule (e) with frozen labels. By month: Apr 9,296, May -3,200, Jun 0.
-- **June (= Fold B), model vs rule (e) with frozen labels:** 0 vs 4,919; difference -4,919 (paired 95% range -17,001 to 4,602) - within the noise.
-- **Calibration is now fully out-of-time.** Pooled backtest: Σp 25.6 vs 45 actual frauds; June: Σp 12.8 vs 22.
+- **Monthly backtest Apr-Jun (5c):** net Rs 13,645 in total vs Rs 0 for doing nothing and -11,242 for rule (e) with frozen labels. By month: Apr 9,296 (9 checks, 2 caught), May -3,200 (5 checks, 0 caught), Jun 7,549 (6 checks, 5 caught).
+- **June (= Fold B), model vs rule (e) with frozen labels:** 7,549 vs 4,919; difference 2,630 (paired 95% range -5,603 to 9,374) - within the noise.
+- **Calibration:** out-of-time, May left out (post-hoc). Saved model slope 0.51 (5b: 0.21); on Apr-Jun 2026 claims its p reaches 25.0% and 12 of 2,136 claims would pass the check rule (in-sample illustration only). Pooled backtest Σp 28.4 vs 45 actual frauds.
 - **Expect test to be weaker than June.** Test labels are frozen at 1 Jul for all of Jul-Sep (0-3 months old), and Step 5's 30-day-delay ablation showed the model is very sensitive to label age. Kestrel should feed investigation outcomes back monthly.
-- **Problem: the out-of-time calibration is too flat to drive the check rule.** The saved model's Platt slope is 0.21. On the Apr-Jun 2026 claims, its raw scores run up to 4.8 on the log-odds scale (0 = even odds), yet calibrated p only reaches 6.8%, and only 5 of those 2,136 claims would pass the check rule. Cause: of the 3 calibration months, May is scored by a model trained before May, which ranks May upside down (section 8.3: ROC-AUC 0.227), so the fitted curve flattens. The June table above shows the cost: claims given 5-10% were fraud 9 times in 17. Ranking (PR-AUC) is unaffected; only the size of p and so the check decision suffer. This is the price of a fully out-of-time curve straight after a regime change. The saved curve is frozen, so test scoring will stay this flat. It is expected to sharpen only when the model is retrained and recalibrated with July+ labels (leaving May out of the calibration months alone would raise the slope to about 0.5). Options are listed in DECISIONS.md; not changed here because the 5b choices were fixed in advance.
 - **Behaviour direction only partly fixed by weighting:** with 5×, claims 30d + 90d together and the near-threshold share point the right way (the pre-written rule), but `p_claims_30d` on its own is still negative - it overlaps heavily with `p_claims_90d`.
-- **Label-history signs:** `p_past_frauds` gets a negative sign while `p_fraud_rate_smoothed` and `p_recent_frauds` are positive. They are strongly correlated, so read them as one group; plain-English reasons (Step 9) should explain them together, not one by one.
+- **Label-history signs:** the label-history features are strongly correlated and can take opposite signs (see the table above); read them as one group. Plain-English reasons (Step 9) should explain them together, not one by one.
 - **Everything rests on few frauds** (22 in June, 45 in Apr-Jun). Treat every rupee figure as a range.
 
 ## 10. What I threw away
@@ -328,6 +364,7 @@ Before calibration the same model's average p was 34.7% (balanced class weights 
 - Isotonic calibration: with ~30 frauds per calibration window it would make a jagged step function.
 - Step 5's first calibration (out-of-time with one helper and refit): curve went flat (section 7).
 - Step 5's in-sample calibration: replaced in 5b by out-of-time monthly calibration for method cleanliness, although it scored better on Fold B (section 8.1).
+- 5b's calibration including May: too flat (slope 0.21); May left out in 5c (section 8.6, post-hoc).
 - A random train/validation split: forbidden (time order matters; the policy changed in May 2026).
 - LightGBM: not better beyond the noise on Fold B (section 3), and harder to explain.
 - Features: `new_partner`, `partner_age_days`, `serial_seen_before`, `p_labelled_claims` (section 6), `inspector_note_present` (5b).
