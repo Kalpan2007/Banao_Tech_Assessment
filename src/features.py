@@ -240,14 +240,16 @@ def build_features(claims: pd.DataFrame, history: pd.DataFrame, label_cutoff) ->
     return f
 
 
-def build_features_by_quarter(claims: pd.DataFrame, history: pd.DataFrame) -> pd.DataFrame:
+def build_features_by_quarter(claims: pd.DataFrame, history: pd.DataFrame, label_lag_days: int = 0) -> pd.DataFrame:
     """
     Features for many months of claims, the way the model would really be used: labels are refreshed once a
     quarter, so each calendar quarter is built with label_cutoff = the first day of that quarter.
     Apr-Jun 2026 -> cutoff 1 Apr 2026 and Jul-Sep 2026 -> 1 Jul 2026, exactly as in CLAUDE.md rule 9.
     Training rows therefore see labels that are 0-3 months stale, just like the validation and test rows.
+    label_lag_days > 0 moves every cutoff earlier (a sensitivity check: "labels take N days to be decided").
     """
     quarter_start = pd.to_datetime(claims["submitted_at"]).dt.to_period("Q").dt.start_time
-    parts = [build_features(claims.loc[idx], history, cutoff)
+    lag = pd.Timedelta(days=label_lag_days)
+    parts = [build_features(claims.loc[idx], history, cutoff - lag)
              for cutoff, idx in quarter_start.groupby(quarter_start).groups.items()]
     return pd.concat(parts).loc[claims.index]

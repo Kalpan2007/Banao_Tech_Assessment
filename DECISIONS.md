@@ -251,3 +251,78 @@ single: 0 mismatches on 300 test rows; 30+ report numbers recomputed; the report
 - The report now says the inspector note is assumed to be written at submission, and explains that "approved" /
   "confirmed" describe the fault, not the fraud decision.
 - Verifier round 2 (Step 4): 9/9 PASS.
+
+---
+
+## 2026-12-09 20:35 - Step 5: model
+
+**Built.** `src/train.py` (about 1 minute): two time-based folds, LR vs LightGBM, ablations, fairness check,
+calibration, final retrain. It writes `reports/model.md` and `models/model.pkl`.
+`features.build_features_by_quarter` gained `label_lag_days` (default 0) for the 30-day label-delay ablation.
+
+**Setup.**
+- Fold A trains before 1 Apr 2026 and validates on Apr-Jun (2,136 claims, 45 frauds, cutoff 1 Apr).
+- Fold B trains before 1 Jun and validates on June (720 claims, 22 frauds, cutoff 1 Jun).
+- Training rows use quarterly label cutoffs.
+- History is cut at 1 Jul 2026, so test claims are never read.
+- Check rule = expected rupees > 0 (CLAUDE.md rule 8).
+
+**Biggest finding: the pattern flipped on 1 May 2026.** A model trained only before April ranks April well
+(ROC-AUC 0.73 LR) but ranks May-Jun claims *worse than random* (0.13). The old fraud outlets stopped and new ones
+started (Step 4). So Fold A is a stress test, and **Fold B decides**, because it is the only fold whose training data
+includes post-May claims.
+
+**Tried, then changed (all decided on validation; test never used):**
+1. **Calibration.**
+   - First design: fit Platt out-of-time on a helper model trained on the window minus its last 3 months, then refit.
+     It failed in Fold B: the helper had never seen a post-May claim, so the curve was almost flat (LR slope 0.34,
+     highest p 14%) and the check rule never fired (0 checks).
+   - Now: Platt is fitted on the final model's own scores for the last 3 months of its window. On Fold B validation
+     this has lower log loss (0.105 vs 0.116) and total p 21.4 vs 22 actual frauds.
+   - Risk: in-sample fit can be over-confident. On Fold A it is worse, because that model ranks upside down.
+     Both methods are shown side by side in model.md section 7.
+2. **Selection rule.**
+   - The first rule weighed both folds equally. It picked LightGBM because of Fold A, where every model is worse
+     than random after May, and it applied feature drops judged one by one.
+   - Replaced by: Fold B decides. Keep LR unless LightGBM is better beyond the noise in net Rs or PR-AUC (paired
+     bootstrap). Feature drops are tested cumulatively against the best full model.
+   - Because this choice was made after seeing validation results, Fold B is somewhat optimistic. Logged openly.
+3. **Fairer baseline added:** rule (e) with labels frozen at the cutoff (what a rule could use on test).
+
+**Choice.**
+- Logistic regression (C=0.1, balanced weights, log1p + scaling, one-hot) with Platt calibration.
+- 28 features: dropped `new_partner` + `partner_age_days` (fairness; cost Rs 640 on Fold B, within the noise) and
+  `serial_seen_before` + `p_labelled_claims` (clock risk; within the noise).
+- LightGBM was not better beyond the noise on Fold B: net -1,784 (range -6,720 to 3,473); PR-AUC +0.108
+  (range -0.027 to +0.241).
+- Legacy down-weighting: no clear gain, so not used.
+- Final on Fold B: net Rs 3,439 (range -1,280 to 9,755), 5 checks, 3 frauds caught, PR-AUC 0.361.
+  This is within the noise of rule (e) with frozen labels (4,919).
+
+**Honest limits.**
+- The model does not clearly beat a one-line rule on one noisy month.
+- Its value is a probability per claim (few checks; 3 of 5 were fraud in one month, a hint only), reasons per claim, and a signal that does not expire
+  (a frozen-label 60-day rule flags nobody by September).
+- 30-day label delay: Fold B PR-AUC 0.341 → 0.041 (all-features model; base rate 0.031). Kestrel must
+  feed outcomes back monthly. Test labels are frozen for up to 3 months (vs at most 1 in Fold B), so
+  expect Aug-Sep test performance below the Fold B figures.
+- Open question: dropping partner behaviour scored better on Fold B (range of the gain 0 to 4,546). Kept it: not a
+  planned step, one month of data, and it is the only label-free signal for brand-new outlets.
+
+**Saved.** `models/model.pkl`: a plain dict with the pipeline, Platt (a, b), feature list, version 1.0.0, library
+versions, validation numbers and test label cutoff 1 Jul 2026. 8.9 KB, no data rows, no partner IDs. It is
+**committed**, because the app must start on a clean machine (CLAUDE.md rule 5).
+
+**Verifier round 1 (Step 5): 9/9 PASS, with wording flags. Fixed:**
+- PR-AUC typo in this log (0.361 → 0.341 for the all-features model).
+- model.md now says the two feature drops each cost Rs 640 and pass only at the edge of a low-power noise test.
+  They are justified by fairness and drift, not "free".
+- Added caveats:
+  - Calibration holds on Fold B only (it fails on Fold A).
+  - Test labels are up to 3 months stale, so expect weaker results than Fold B.
+  - The fairness result rests on a handful of checks.
+- Softened "higher precision" (3 of 5 checks in one month).
+- The accuracy column now names the 98.73% train baseline.
+- Note: model.pkl stores `trained_on` = today's date, so it is byte-identical only when retrained on the same day.
+  The predictions are identical.
+- Verifier round 2 (Step 5): all PASS; numbers unchanged; one DECISIONS line softened.
