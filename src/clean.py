@@ -14,6 +14,7 @@ What this script does (in order):
 Run:  python src/clean.py
 """
 
+import hashlib
 from pathlib import Path
 
 import pandas as pd
@@ -29,16 +30,29 @@ CLEAN_DIR = DATA_DIR / "clean"
 POLICY_CHANGE_DATE = pd.Timestamp("2026-05-01")
 
 
+# MD5 of the original client files. If any raw file changes (edited, re-exported, damaged), we stop
+# instead of silently producing different numbers. See DECISIONS.md "Data incident" for why this exists.
+RAW_MD5 = {
+    "train.csv": "327013331ee41051d5adb5e18b289397",
+    "test_unlabelled.csv": "8f98160cdaa20da5d8d3e7d62f7538fb",
+    "partners.csv": "a5d081828ff1910577cfabcff38a1678",
+    "products.csv": "bfe6bad48c72fbaf66d0bba344f5f720",
+}
+
+
+def md5_of(path: Path) -> str:
+    return hashlib.md5(path.read_bytes()).hexdigest()
+
+
 def find_data_file(name: str) -> Path:
-    """
-    Find a file in data/ by its name ending.
-    The pack's files came with a random prefix (e.g. '56cf...-train.csv'),
-    so we match '*train.csv' instead of the exact name. Works with or without the prefix.
-    """
-    matches = sorted(DATA_DIR.glob(f"*{name}"))
-    if len(matches) != 1:
-        raise FileNotFoundError(f"Expected exactly one file ending in '{name}' in {DATA_DIR}, found {len(matches)}")
-    return matches[0]
+    """Return data/<name> after checking its MD5 against the original pack. Fails loudly on any change."""
+    path = DATA_DIR / name
+    if not path.exists():
+        raise FileNotFoundError(f"Missing raw file {path}. Restore it from data/raw_backup/.")
+    if name in RAW_MD5 and md5_of(path) != RAW_MD5[name]:
+        raise RuntimeError(f"{path} does not match the original pack (MD5 changed). "
+                           f"Do not continue - restore it from data/raw_backup/.")
+    return path
 
 
 def log(step: str, before: int, after: int) -> None:

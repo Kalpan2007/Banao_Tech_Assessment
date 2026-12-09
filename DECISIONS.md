@@ -104,3 +104,39 @@ post-May frauds exist, so Apr–Jun validation will be noisy. 14 test partners (
 - Concentration ranking tie-break changed from rupees (which inflated rupee share) to partner_id: top-20 rupee share 88% → 84%.
 - Monthly fraud chart y-axis now starts at 0; Rs 1,995 note added (77 partners, old-partner ones all genuine).
 - Verifier round 2: items 1, 2, 3, 5, 6 PASS; item 4 had 2 untagged small-sample figures (36/76, 0/150) — tagged. All items now resolved.
+
+## 2026-12-09 — Partner-ID masking, a data incident, and history rewrite
+
+**Why mask.** The brief requires a public repo, but policy §10 says Kestrel's operational data must not be
+published. Aggregates are fine; real partner IDs are not. Decision: the repo stays public, every published file
+uses stable labels ("Outlet A" = most fraud in clean train, ties by partner_id), and the ID → label mapping lives
+only in `data/partner_labels.csv` (gitignored). `src/masking.py` builds it once and re-uses it; `explore.py` passes
+every table and line through `mask_text()`, which fails loudly on an unmapped ID instead of publishing it.
+Also removed the exact onboarding date from the published top-20 table: city + type + date would re-identify an outlet.
+
+**Data incident (my mistake).** The first masking script walked the whole project folder and only skipped `.git`.
+It therefore rewrote files under `data/`: the raw `train.csv`, `test_unlabelled.csv`, `partners.csv`, both clean
+files, and the mapping file itself, replacing real IDs with labels. The replacement was one-to-one, so no
+analysis numbers changed, but the client's raw files were altered and the mapping back to real IDs was lost.
+No other copy existed on the machine. Nothing damaged was ever committed (data/ is gitignored).
+- Recovery: the original pack was restored by the user and checked against known MD5 hashes (all 4 matched;
+  two files had misspelled names and were renamed to the README names, content untouched). Real IDs present,
+  no "Outlet" text in any raw file. `clean.py` and `explore.py` re-run: identical numbers; rebuilt mapping matches
+  all 24 ID → label pairs recorded before the incident.
+- Safeguards added:
+  1. `data/raw_backup/` holds a copy of the pack; both copies are read-only (a test write is blocked).
+  2. `clean.py` checks the MD5 of every raw file before reading it and stops if any changed (tested with a
+     tampered copy outside data/).
+  3. The masking script now edits only files named explicitly on the command line, refuses directories and any
+     path under `data/`, opens the mapping read-only, and aborts on unmapped IDs.
+- Lesson: any script that writes files gets an explicit file list, never a folder walk.
+
+**History rewrite.** Commits 1–2 had already pushed 20 real partner IDs (in CLAUDE.md, findings.md,
+explore_tables.md) plus exact onboarding dates. History was rewritten with `git filter-branch --tree-filter`
+running the safe masking script on exactly those three files, then searched the full `git log -p` for the partner-ID prefix before
+force-pushing. Note: GitHub may keep the old commits reachable by direct SHA link for a while after a force-push.
+
+**findings.md, finding 2.** Removed the interaction odds ratio (~2,000; the earlier "OR 0.06" came from the same
+model). Model B has near-separation (1 fraud in 1,390 pre-May new-partner claims), so its estimates are unstable.
+The finding now rests on the within-period rates (0.07% vs 1.25% before May; 16.0% vs 0.16% after).
+`explore_tables.md` still shows model B, with an explicit "unstable, not quoted" warning.

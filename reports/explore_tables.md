@@ -134,6 +134,9 @@ Clean train: 11,146 labelled claims (141 fraud, 1.27%). Clean test: 2,252 claims
 | new_x_post | 7.61 | 2.02e+03 | 176 | 2.31e+04 | 9.45e-10 |
 
 
+WARNING: model B is unstable (near-separation: only 1 fraud among 1,390 pre-May new-partner claims), so its odds ratios swing with tiny changes and are NOT quoted in findings.md. Use the within-period rates in the 'New vs old partners, WITHIN each period' table instead.
+
+
 Read: odds_ratio > 1 raises fraud odds, < 1 lowers them, holding the other columns fixed. If the 95% interval crosses 1, the effect is not clearly different from zero.
 
 
@@ -155,7 +158,7 @@ Read: odds_ratio > 1 raises fraud odds, < 1 lowers them, holding the other colum
 | 20 | 78.01 | 83.77 | 9 | 11 |
 
 
-**Top 20 partners by fraud count**
+**Top 20 partners by fraud count (partner IDs masked; mapping in data/partner_labels.csv)**
 
 | partner_id | partner_type | city | new_or_old | claims | frauds | partner_fraud_rate_% | fraud_rs | frauds_pre_may | frauds_post_may |
 |---|---|---|---|---|---|---|---|---|---|

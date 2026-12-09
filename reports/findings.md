@@ -43,13 +43,14 @@ back 37 clean outlets for each 8 with fraud.
 ### 2. The pooled "new partners are twice as risky" number is misleading, because the effect flips between periods
 - The logistic regression with main effects only (new partner, post-May, small claim, inspected) gives new partners
   an odds ratio of **2.0 (95% CI 1.35–2.93)**. That looks like "new partners are twice as risky".
-- The 2.0 is an average of two opposite effects, which a *new partner × post-May* term exposes:
-  - **Before May, new partners have much lower odds** (OR 0.06, CI 0.008–0.41).
-  - **After May, new partners have far higher odds.** The interaction's odds ratio is about 2,000, with a 95% interval of
-    176 to 23,000. The interval is that wide because some cells hold very few frauds. Read it as "the direction is clear,
-    the exact size is not".
+- The 2.0 is an average of two opposite effects. The within-period rates show it directly:
+  - **Before May:** new partners 0.07% (1/1,390, small sample) against old partners 1.25% (104/8,325). New partners are *lower* risk.
+  - **After May:** new partners 16.0% (34/212) against old partners 0.16% (2/1,219, small sample). New partners are far *higher* risk.
+- We do not quote a size for this flip from a regression. A model with a *new partner × post-May* term gives an unstable
+  number, because only 1 of 1,390 pre-May new-partner claims is fraud ("near-separation"), so tiny changes move the
+  estimate a lot. The two pairs of rates above are the evidence.
 - This is a mix of confounding and *effect modification*. The new-partner effect depends on the period, and it lines up
-  with the policy change. After May, new partners really are far riskier as a group (16.0% vs 0.16%), but that is driven by 8 outlets.
+  with the policy change. After May, new partners really are far riskier as a group, but that is driven by 8 outlets.
 - After May, "inspected" and "small claim" are almost the same variable (correlation −0.94), so the model cannot separate
   them. The policy made small claims uninspected.
 

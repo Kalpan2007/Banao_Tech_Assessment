@@ -31,6 +31,7 @@ from sklearn.linear_model import LogisticRegression
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 from clean import POLICY_CHANGE_DATE, dedupe_resubmissions, load_raw, tidy_types  # noqa: E402
+from masking import mask_text  # noqa: E402
 
 CLEAN_DIR = ROOT / "data" / "clean"
 REPORTS = ROOT / "reports"
@@ -110,16 +111,17 @@ class Report:
         self.parts.append(f"\n## {text}\n")
         print(f"\n=== {text} ===")
 
+    # Every table/line is passed through mask_text, so real partner IDs never reach reports/ (policy §10).
     def table(self, title: str, df: pd.DataFrame, floatfmt: str = "{:.2f}"):
-        self.parts.append(f"\n**{title}**\n\n{md_table(df, floatfmt)}\n")
-        print(f"\n{title}\n{df.to_string(index=False)}")
+        self.parts.append(mask_text(f"\n**{title}**\n\n{md_table(df, floatfmt)}\n"))
+        print(mask_text(f"\n{title}\n{df.to_string(index=False)}"))
 
     def line(self, text: str):
-        self.parts.append(f"\n{text}\n")
-        print(text)
+        self.parts.append(mask_text(f"\n{text}\n"))
+        print(mask_text(text))
 
     def save(self, path: Path):
-        path.write_text("\n".join(self.parts), encoding="utf-8")
+        path.write_text(mask_text("\n".join(self.parts)), encoding="utf-8")
 
 
 def bar_labels(ax, bars, values, fmt="{:.1f}%"):
@@ -289,6 +291,9 @@ def section_new_partners(tr: pd.DataFrame, rep: Report):
     tr_i = tr.assign(new_x_post=tr.new_partner * tr.post_may)
     m2 = fit_logit(tr_i, ["new_partner", "post_may", "small_claim", "inspected", "new_x_post"])
     rep.table("Logistic regression B (adds new_partner x post_may interaction): odds ratios", m2, "{:.3g}")
+    rep.line("WARNING: model B is unstable (near-separation: only 1 fraud among 1,390 pre-May new-partner claims), "
+             "so its odds ratios swing with tiny changes and are NOT quoted in findings.md. "
+             "Use the within-period rates in the 'New vs old partners, WITHIN each period' table instead.")
     rep.line("Read: odds_ratio > 1 raises fraud odds, < 1 lowers them, holding the other columns fixed. "
              "If the 95% interval crosses 1, the effect is not clearly different from zero.")
     rep.line(f"- Correlation inspected vs small_claim after May: "
@@ -349,11 +354,11 @@ def section_concentration(tr: pd.DataFrame, rep: Report):
     rep.table("Share of all fraud from the top-N partners (ranked by fraud count)", pd.DataFrame(rows))
 
     top20 = per.head(20).reset_index()
-    top20["onboarded"] = top20["onboarded"].dt.date
+    # Exact onboarding date is left out on purpose: city + type + date would re-identify a masked outlet.
     top20["new_or_old"] = np.where(top20.share_new_at_fraud > 0.5, "new", "old")
     top20["partner_fraud_rate_%"] = 100 * top20.frauds / top20.claims
-    rep.table("Top 20 partners by fraud count",
-              top20[["partner_id", "partner_type", "city", "onboarded", "new_or_old", "claims", "frauds",
+    rep.table("Top 20 partners by fraud count (partner IDs masked; mapping in data/partner_labels.csv)",
+              top20[["partner_id", "partner_type", "city", "new_or_old", "claims", "frauds",
                      "partner_fraud_rate_%", "fraud_rs", "frauds_pre_may", "frauds_post_may"]], "{:,.1f}")
 
     # Same partners, before vs after May: did behaviour change when inspection was removed?
