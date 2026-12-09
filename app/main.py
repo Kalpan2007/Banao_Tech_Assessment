@@ -40,6 +40,7 @@ from metrics import CHECK_COST_RS, GOODWILL_RS  # noqa: E402
 
 MODEL_PATH = ROOT / "models" / "model.pkl"
 CATALOGUE_PATH = ROOT / "app" / "catalogue.csv"     # product catalogue only (SKU, family, list price, warranty)
+DEMO_DIR = ROOT / "app" / "demo"                    # SYNTHETIC demo outlets (DEMO-01/02/03) - made up, not Kestrel data
 DIST = ROOT / "frontend" / "dist"
 LOW_BAND, HIGH_BAND = 0.05, 0.20                   # risk bands: low < 5% <= medium < 20% <= high
 REASON_MIN = 0.10                                  # effects smaller than this (log-odds) are not worth a reason
@@ -144,21 +145,35 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
     known_up_to = (label_cutoff - pd.Timedelta(days=1)).strftime("%d %b %Y")
     catalogue = pd.read_csv(CATALOGUE_PATH).set_index("sku")
 
-    # Partner history from the raw pack, if present (never committed).
-    history, partners, pack_note = None, None, None
+    # Synthetic demo outlets (committed, made up) so the screen's examples show outlet reasons on any machine.
+    demo_history = pd.read_csv(DEMO_DIR / "demo_history.csv", parse_dates=["submitted_at"])
+    demo_partners = pd.read_csv(DEMO_DIR / "demo_partners.csv", dtype=str).set_index("partner_id")
+    demo_ids = {"DEMO-01", "DEMO-02", "DEMO-03"}
+
+    # Real partner history from the raw pack, if present (never committed).
+    real_loaded, pack_note, history_end = False, None, None
     try:
         history, partners = clean.history_from_raw(data_dir)
         history["submitted_at"] = pd.to_datetime(history["submitted_at"])
+        history_end = history["submitted_at"].max()
         partners = partners.set_index("partner_id")
+        real_loaded = True
     except FileNotFoundError:
         pack_note = (f"Partner history is not loaded (no data pack in {data_dir.name}/): this claim was scored "
                      "with its own details only, treating the outlet as average. Put the data pack in data/ "
                      "for full scoring.")
     except RuntimeError as err:   # pack present but changed: refuse to use it
         pack_note = f"Partner history was not loaded because the data pack failed its integrity check ({err})."
-    history_end = history["submitted_at"].max() if history is not None else None
-    empty_history = pd.DataFrame({c: pd.Series(dtype="datetime64[ns]" if c == "submitted_at" else "object")
-                                  for c in HISTORY_INPUT_COLUMNS})
+    # Real claims are always scored against the real history alone (so the API equals predictions.csv exactly);
+    # demo claims against the real network + the three demo outlets, or, with no pack, the synthetic background.
+    if real_loaded:
+        mine = demo_history[demo_history["partner_id"].isin(demo_ids)]
+        history_demo = pd.concat([history, mine[HISTORY_INPUT_COLUMNS + ["claim_id"]]], ignore_index=True)
+        partners = pd.concat([partners, demo_partners.loc[sorted(demo_ids)]])
+    else:
+        history = history_demo = demo_history     # non-demo claims then have their history inputs neutralised
+        partners = demo_partners
+    demo_note = ("{pid} is a made-up demo outlet: its claim history is synthetic (app/demo/), not Kestrel data.")
 
     app = FastAPI(title="Kestrel claim scoring", version=bundle["version"],
                   description="Scores one warranty claim for fraud risk. No paid API; reasons come from the model.")
@@ -182,14 +197,16 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
         row.update(family=prod["family"], list_price_inr=float(prod["list_price_inr"]),
                    warranty_months=int(prod["warranty_months"]),
                    onboarded_date=pd.Timestamp(claim.submitted_at).normalize(), partner_type="unknown")
-        if partners is not None:
-            if claim.partner_id in partners.index:
-                known = True
-                row.update(onboarded_date=pd.Timestamp(partners.at[claim.partner_id, "onboarded_date"]),
-                           partner_type=partners.at[claim.partner_id, "partner_type"])
-            else:
-                warnings.append(f"Partner {claim.partner_id} is not in the partner list: treated as a new partner "
-                                "with no history.")
+        is_demo = claim.partner_id in demo_ids
+        if is_demo or (real_loaded and claim.partner_id in partners.index):
+            known = True
+            row.update(onboarded_date=pd.Timestamp(partners.at[claim.partner_id, "onboarded_date"]),
+                       partner_type=partners.at[claim.partner_id, "partner_type"])
+            if is_demo:
+                warnings.append(demo_note.format(pid=claim.partner_id))
+        elif real_loaded:
+            warnings.append(f"Partner {claim.partner_id} is not in the partner list: treated as a new partner "
+                            "with no history.")
         if claim.days_since_purchase > int(prod["warranty_months"]) * 30.4375:
             warnings.append("The purchase date is outside the product's warranty period.")
         ts = pd.Timestamp(claim.submitted_at)
@@ -202,9 +219,10 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
 
     def score_claim(claim: Claim) -> dict:
         frame, warnings, known = claim_frame(claim)
-        X = build_features(frame, history if history is not None else empty_history, label_cutoff)
+        demo = claim.partner_id in demo_ids
+        X = build_features(frame, history_demo if demo else history, label_cutoff)
         z = pipe["prep"].transform(X[features])
-        if history is None:      # no pack: partner-history inputs set to an average outlet (contribute nothing)
+        if not real_loaded and not demo:   # no pack: partner-history inputs set to an average outlet (contribute 0)
             idx = [i for i, f in enumerate(col_feature) if f in HISTORY_FEATURES]
             z[:, idx] = ref_mean[idx]
             warnings.insert(0, pack_note)
@@ -217,7 +235,7 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
         ev = p * amount - (1 - p) * GOODWILL_RS - CHECK_COST_RS
         decision = "check" if ev > 0 else "pay"
         band = "high" if p >= HIGH_BAND else "medium" if p >= LOW_BAND else "low"
-        up, down = reasons(contrib, f, claim, frame.iloc[0], history is not None and known)
+        up, down = reasons(contrib, f, claim, frame.iloc[0], known and (real_loaded or demo))
         return {
             "claim_id": claim.claim_id,
             "fraud_probability": round(p, 6),
@@ -240,7 +258,8 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
             "reason_in_favour": down,
             "model_version": bundle["version"],
             "fraud_results_known_up_to": known_up_to,
-            "scoring_mode": "full" if history is not None else "claim details only",
+            "scoring_mode": ("demo outlet (synthetic history)" if demo else
+                             "full" if real_loaded else "claim details only"),
             "warnings": warnings,
         }
 
@@ -377,15 +396,16 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
 
     @app.get("/health")
     def health():
-        return {"status": "ok", "model_version": bundle["version"], "history_loaded": history is not None}
+        return {"status": "ok", "model_version": bundle["version"], "history_loaded": real_loaded}
 
     @app.get("/meta")
     def meta():
         return {
             "model_version": bundle["version"],
             "fraud_results_known_up_to": known_up_to,
-            "history_loaded": history is not None,
-            "scoring_mode": "full" if history is not None else "claim details only",
+            "history_loaded": real_loaded,
+            "scoring_mode": "full" if real_loaded else "claim details only",
+            "demo_outlets": sorted(demo_ids),
             "skus": [{"sku": s, "family": r["family"], "list_price_inr": float(r["list_price_inr"]),
                       "warranty_months": int(r["warranty_months"])} for s, r in catalogue.iterrows()],
             "risk_bands": {"low": f"below {LOW_BAND:.0%}", "medium": f"{LOW_BAND:.0%} to {HIGH_BAND:.0%}",

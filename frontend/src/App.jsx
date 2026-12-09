@@ -117,7 +117,7 @@ export default function App() {
             ))}
           </div>
           <p className="mb-4 text-xs text-slate-500">
-            Examples use made-up outlets (DEMO-01 …), so reasons about an outlet's history cannot appear for them.
+            Examples use made-up outlets (DEMO-01/02/03) with a synthetic claim history, not real Kestrel data.
           </p>
 
           <div className="grid gap-4 sm:grid-cols-2">

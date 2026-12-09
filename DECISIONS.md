@@ -565,3 +565,35 @@ predictions.csv for all 2,252 test claims (exact). Fixed from its suggestions an
   clear message. The screen shows the field list once, with form labels.
 - 35 tests pass. frontend/dist was rebuilt.
 - Verifier round 2 (Steps 8-9): all PASS. Fixed its one new nit: a single fraud reads "1 confirmed fraud on record, in the 90 days up to 30 Jun 2026" (no "all of them").
+
+---
+
+## 2026-12-10 02:11 - Demo outlets, README, repo check
+
+**Synthetic demo outlets (`app/demo/`).**
+- DEMO-01/02/03 get a made-up claim history from a seeded script (`make_demo_history.py`), clearly labelled
+  synthetic. On a clean machine the examples now show realistic outlet reasons:
+
+  | Demo | Probability | Band | Decision |
+  |---|---|---|---|
+  | DEMO-01 | ~94% | high | CHECK ("68% of recent claims just under Rs 2,000", "8 confirmed frauds") |
+  | DEMO-02 | ~1% | low | PAY |
+  | DEMO-03 | ~8% | medium | PAY |
+
+- **Synthetic background (200 outlets, dense in the last 90 days).** Without it, DEMO-01's flood dominated the
+  "all outlets" comparison, and clean DEMO-02 was told it had an unusual near-limit share (6.4% vs 1.4%).
+  It is used only when the pack is absent.
+- **Bug caught by the test:** first I added the demo claims to the real history. That shifted the network-wide
+  averages, so real claims no longer matched predictions.csv (0.02555 vs 0.02511). Fixed: real claims are always
+  scored against real history alone; demo claims against real + demo (or synthetic, without the pack).
+- Every demo response carries a warning that the outlet is made up.
+
+**README** is written for a reviewer on a clean machine: quick start, optional pack, reproduce table with measured
+times, a curl example whose response was captured from a no-pack server, architecture, evidence links, decisions,
+limitations, data policy. memo.md placeholder added.
+
+**Repo check.**
+- No TODO/FIXME, unused imports or uncalled functions (AST scan).
+- The full pipeline re-run gives byte-identical reports and predictions.csv. model.pkl differs only in
+  `trained_on`, so it was restored to the committed copy.
+- 36 tests pass.

@@ -88,7 +88,7 @@ def test_unknown_partner_gets_a_warning(client):
 
 def test_app_starts_and_scores_without_the_data_pack(bare_client):
     assert bare_client.get("/health").json() == {"status": "ok", "model_version": "1.2.0", "history_loaded": False}
-    r = bare_client.post("/score", json=VALID)
+    r = bare_client.post("/score", json={**VALID, "partner_id": "SOME-OUTLET"})
     assert r.status_code == 200
     body = r.json()
     assert body["scoring_mode"] == "claim details only"
@@ -142,3 +142,15 @@ def test_malformed_json_and_empty_body_messages(client):
     assert r.status_code == 422 and r.json()["errors"][0] == {"field": "", "message": "the request body is not valid JSON"}
     r = client.post("/score")
     assert r.status_code == 422 and "claim details are missing" in r.json()["detail"]
+
+
+def test_demo_outlets_show_outlet_reasons_without_the_data_pack(bare_client):
+    # The three demo outlets have SYNTHETIC history (app/demo/), so the examples work on a clean machine.
+    fraud = {**VALID, "partner_id": "DEMO-01", "sku": "KH-AF-01", "claim_amount_inr": 1990, "photo_attached": "N",
+             "partner_inspected": "N", "inspector_note": None, "customer_prior_claims": 1}
+    r1, r2 = bare_client.post("/score", json=fraud).json(), bare_client.post("/score", json=VALID).json()
+    assert r1["scoring_mode"] == r2["scoring_mode"] == "demo outlet (synthetic history)"
+    assert r1["decision"] == "check" and r1["risk_band"] == "high"
+    assert any("outlet" in x["text"] for x in r1["reasons"])
+    assert r2["decision"] == "pay" and r2["risk_band"] == "low"
+    assert any("synthetic" in w for w in r1["warnings"])
