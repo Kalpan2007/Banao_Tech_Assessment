@@ -62,3 +62,45 @@ Saved to `data/clean/train_clean.csv` and `data/clean/test_clean.csv` (gitignore
   so the feature would be 0 for every test claim — the model could learn a pattern it can never use at
   prediction time. It is also only known *after* a re-send, so at first submission it is always 0 (leakage risk).
   It stays in the clean files for data-quality analysis only.
+
+## 2026-12-09 — Step 2: `src/explore.py` + `reports/findings.md`
+
+**Built.** `explore.py` reads `data/clean/`, writes every table (with n, 95% Wilson interval, "small sample" flag
+when < 100 claims or < 5 frauds) to `reports/explore_tables.md`, and 8 charts to `reports/`. `findings.md` is the
+plain-English write-up; every number in it is traceable to `explore_tables.md`.
+
+**Definitions chosen.**
+- New partner = `submitted_at - onboarded_date < 365 days` (onboarded within 12 months before the claim).
+  Checked: no claim is dated before its partner's onboarding.
+- Small claim = amount < Rs 2,000 (policy §5). Post-May = `submitted_at >= 2026-05-01`.
+- Label-noise check compares legacy vs CRM only BEFORE May (same inspection regime), so the policy change
+  can't be mistaken for a system difference.
+
+**What I changed along the way.**
+- First look suggested "post-May fraud = new partners" (16% vs 0.16%). Before writing that, added a same-partner
+  before/after table: the 10 post-May fraud partners were 0/165 before May. So the trigger is the policy, used by
+  a few outlets; age is a proxy. Also added "excluding top-10 partners" tables for partner type and city, because
+  both raw signals turned out to be a few outlets (franchise 2.0% → 0.52% without them).
+- Logistic regression: ran the requested main-effects model AND a version with `new_partner × post_may`. The
+  main-effects model alone says "new = 2× risk", which is misleading (the effect flips sign by period).
+  Standard errors from the inverse Hessian (no statsmodels — not in the stack).
+- Added an amount-band analysis (not in the brief) because Rs 1,900–1,999 / exactly Rs 1,995 claims appeared
+  only after May.
+
+**Thrown away.** A single fraud-rate-by-city chart (18 bars, mostly small samples, and driven by 2–3 outlets) —
+kept as a table only.
+
+**Implications noted for later steps (not decided yet).** Partner history features (time-safe); fraud labels lag
+in reality (investigation takes time) — think about this before using "partner's past fraud rate". Only 36
+post-May frauds exist, so Apr–Jun validation will be noisy. 14 test partners (81 claims) are unseen in train.
+
+**Verifier round 1 (Step 2): 4 PASS, 2 FAIL. Fixed:**
+- Logistic regression B had not converged (lbfgs, default tol). Switched to `solver="newton-cg", tol=1e-10`.
+  Interaction OR moved ~1,600 → ~2,000; conclusions unchanged.
+- Small-sample rates (1–4 frauds or < 100 claims) are now tagged "(small sample)" inside findings.md, not only in tables.
+- Reworded causal or circular claims: "took advantage" → "the data fit…, cannot prove intent"; "clean before May" →
+  "no detected fraud (0/165, weak evidence)"; "only confounding" → "confounding + effect modification".
+  The old-partner comparison group is now chosen by PRE-May fraud only (top 6), so "0 after May" is no longer true by construction.
+- Concentration ranking tie-break changed from rupees (which inflated rupee share) to partner_id: top-20 rupee share 88% → 84%.
+- Monthly fraud chart y-axis now starts at 0; Rs 1,995 note added (77 partners, old-partner ones all genuine).
+- Verifier round 2: items 1, 2, 3, 5, 6 PASS; item 4 had 2 untagged small-sample figures (36/76, 0/150) — tagged. All items now resolved.
