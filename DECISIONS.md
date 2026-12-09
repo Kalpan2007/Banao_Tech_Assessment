@@ -326,3 +326,42 @@ versions, validation numbers and test label cutoff 1 Jul 2026. 8.9 KB, no data r
 - Note: model.pkl stores `trained_on` = today's date, so it is byte-identical only when retrained on the same day.
   The predictions are identical.
 - Verifier round 2 (Step 5): all PASS; numbers unchanged; one DECISIONS line softened.
+
+---
+
+## 2026-12-09 20:53 - Step 5b: rules written BEFORE running anything
+
+Nothing for 5b has been run yet. These rules decide the outcome. They are committed to git before any 5b code
+runs, so the commit time proves they came first.
+
+**Rule for post-May weighting (as given):** adopt post-May weighting only if Fold B PR-AUC does not drop and the
+partner-behaviour coefficients point the way the post-May data shows (more claims / more near-threshold → more fraud).
+
+**How I will apply it exactly (fixed now):**
+- Candidates: rows submitted on/after 1 May 2026 weighted 3× or 5×. The reference is unweighted (1×). All three use
+  the same 27 features, the same model (logistic regression, C=0.1, balanced class weights) and the new out-of-time
+  calibration.
+- "PR-AUC does not drop": Fold B PR-AUC of the weighted model ≥ that of the 1× model (point estimate, 3 decimals).
+- "Coefficients point the right way", on the scaled inputs:
+  - p_claims_30d coef + p_claims_90d coef > 0. They are strongly correlated, so they are judged together.
+  - p_near_threshold_share_90d coef > 0.
+  - Both checks must hold in the Fold B model AND in the model refitted on all labelled data (the one that is saved).
+- If both 3× and 5× pass: take the one with the higher Fold B PR-AUC; on a tie, the smaller weight (3×).
+- If neither passes: keep 1× (unweighted).
+
+**Fixed choices for 5b (not re-decided after seeing results):**
+- Model family stays logistic regression.
+- Features = the Step 5 final 28 minus inspector_note_present = 27. It duplicates partner_inspected and would
+  give a confusing reason.
+- Calibration = out-of-time, month by month. For each of the last 3 months M of a training window, fit the model
+  only on claims before M and score M. Platt is fitted on those out-of-time scores only. Then the model is refitted on
+  the whole window and that Platt curve is applied.
+- Monthly backtest for Apr, May, Jun 2026: train on everything before the month start, label cutoff = month start,
+  score that month.
+- **Memo cost assumption (decided now, before seeing the numbers): lead with Rs 260 per check.**
+  - It is the cost written in the ops policy (§4), so the memo uses the client's own rule.
+  - It is the conservative choice: it never makes the model look better than Rs 0 would.
+  - Farhan (Finance) asked for "fraud stopped per claim checked, in rupees", so fraud Rs caught per check is shown
+    next to it.
+  - Rs 0 per check ("the desk is fixed staff") is shown as a sensitivity only. Even if the salaries are already
+    paid, each check still uses one of the 40 monthly slots.
