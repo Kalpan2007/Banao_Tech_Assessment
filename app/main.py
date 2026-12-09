@@ -114,6 +114,14 @@ FRIENDLY = {
 }
 
 
+def money(x: float) -> str:
+    return f"Rs {x:,.0f}" if x >= 0 else f"\u2212Rs {abs(x):,.0f}"
+
+
+def share_text(x: float) -> str:
+    return f"{x:.1%}" if x < 0.10 else f"{x:.0%}"
+
+
 def problem(errors: list[dict]) -> JSONResponse:
     text = "; ".join(f"{e['field']} {e['message']}" if e["field"] else e["message"] for e in errors)
     return JSONResponse(status_code=422, content={"detail": f"Please check the claim: {text}.", "errors": errors})
@@ -159,8 +167,11 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
     async def friendly_422(request: Request, exc: RequestValidationError):
         errors = []
         for e in exc.errors():
-            field = ".".join(str(x) for x in e["loc"] if x != "body")
-            errors.append({"field": field, "message": FRIENDLY.get(e["type"], e["msg"])})
+            field = ".".join(x for x in e["loc"] if isinstance(x, str) and x != "body")
+            message = FRIENDLY.get(e["type"], e["msg"])
+            if not field and e["type"] == "missing":
+                message = "the claim details are missing (send them as a JSON object)"
+            errors.append({"field": field, "message": message})
         return problem(errors)
 
     # ---- scoring ----
@@ -219,7 +230,7 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
                 "expected_net_rs": round(ev, 2),
                 "explanation": (f"{p:.1%} chance of fraud x Rs {amount:,.0f} = Rs {p * amount:,.0f} expected fraud "
                                 f"stopped, minus {1 - p:.1%} x Rs {GOODWILL_RS} = Rs {(1 - p) * GOODWILL_RS:,.0f} "
-                                f"goodwill if genuine, minus Rs {CHECK_COST_RS} for the check = Rs {ev:,.0f}. "
+                                f"goodwill if genuine, minus Rs {CHECK_COST_RS} for the check = {money(ev)}. "
                                 + ("Positive, so checking is worth it." if ev > 0 else
                                    "Negative, so paying is cheaper than checking.")),
                 "capacity_note": "The desk can check at most 40 claims a month; when more qualify, check the "
@@ -255,8 +266,9 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
         if g == "fraud_history":
             past, recent = int(round(f["p_past_frauds"])), int(round(f["p_recent_frauds"]))
             if up and past > 0:
+                when = "all of them" if recent == past else f"{recent} of them"
                 return (f"This outlet has {past} confirmed fraud{'s' if past != 1 else ''} on record"
-                        + (f", {recent} of them in the 90 days before {known_up_to}." if recent else "."))
+                        + (f", {when} in the 90 days up to {known_up_to}." if recent else "."))
             if not up and past == 0:
                 return "This outlet has no confirmed fraud on record."
             return None
@@ -273,17 +285,22 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
             effects = {c: sum(contrib[i] for i, x in enumerate(col_feature) if x == c) for c in names}
             c = max(effects, key=lambda k: effects[k] if up else -effects[k])
             share, typ = f[c], typical[c]
-            if (up and share > typ) or (not up and share <= typ):
-                return (f"{share:.0%} of this outlet's recent claims were {names[c]} "
-                        f"(typical outlet: {typ:.0%}).")
+            clear_gap = share >= 2 * typ and share - typ >= 0.03     # only a clearly unusual mix is worth a reason
+            if (up and clear_gap) or (not up and share <= typ):
+                return (f"{share_text(share)} of this outlet's recent claims were {names[c]} "
+                        f"(typical outlet: {share_text(typ)}).")
             return None
         if g == "auto":
             if f["auto_approved"]:
-                if up:
+                if not up:
+                    return None
+                if claim.partner_inspected == "N":
                     return (f"At Rs {amt:,.0f}, the claim is just under the Rs 2,000 limit, so it is approved without "
                             "inspection." if f["near_threshold"] else
-                            "Claims under Rs 2,000 are approved without inspection, and this one is.")
-                return None
+                            "The claim is under Rs 2,000, so it is approved without inspection.")
+                return (f"At Rs {amt:,.0f}, the claim is just under the Rs 2,000 auto-approval limit, where most recent "
+                        "fraud has been." if f["near_threshold"] else
+                        "The claim is under the Rs 2,000 auto-approval limit, where most recent fraud has been.")
             if not up:
                 return (f"At Rs {amt:,.0f} the claim is above the Rs 2,000 auto-approval limit; most recent fraud "
                         "has been in smaller, auto-approved claims." if f["after_policy_change"] else

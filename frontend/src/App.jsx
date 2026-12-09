@@ -2,6 +2,12 @@ import { useEffect, useState } from 'react'
 import { DEMOS, EMPTY } from './demos.js'
 
 const rs = (x) => `Rs ${Math.round(x).toLocaleString('en-IN')}`
+const LABELS = {
+  claim_id: 'Claim ID', submitted_at: 'Submitted at', partner_id: 'Partner ID', sku: 'Product (SKU)',
+  product_serial: 'Product serial', days_since_purchase: 'Days since purchase', claim_amount_inr: 'Claim amount',
+  photo_attached: 'Photo attached', partner_inspected: 'Inspected by the partner', claim_description: 'Fault description',
+  inspector_note: 'Inspector note', customer_prior_claims: "Customer's earlier claims",
+}
 const BAND = {
   low: 'bg-emerald-100 text-emerald-800 ring-emerald-200',
   medium: 'bg-amber-100 text-amber-800 ring-amber-200',
@@ -158,11 +164,17 @@ export default function App() {
           {error && (
             <div className="card border-rose-200 bg-rose-50">
               <h2 className="text-sm font-semibold text-rose-900">We could not score this claim</h2>
-              <p className="mt-1 text-sm text-rose-800">{error.message}</p>
-              {error.fields.length > 0 && (
-                <ul className="mt-2 list-disc pl-5 text-sm text-rose-800">
-                  {error.fields.map((f, i) => <li key={i}><span className="font-medium">{f.field || 'request'}</span>: {f.message}</li>)}
-                </ul>
+              {error.fields.length > 0 ? (
+                <>
+                  <p className="mt-1 text-sm text-rose-800">Please check these fields:</p>
+                  <ul className="mt-2 list-disc pl-5 text-sm text-rose-800">
+                    {error.fields.map((f, i) => (
+                      <li key={i}>{f.field ? <span className="font-medium">{LABELS[f.field] || f.field}</span> : null}{f.field ? ': ' : ''}{f.message}</li>
+                    ))}
+                  </ul>
+                </>
+              ) : (
+                <p className="mt-1 text-sm text-rose-800">{error.message}</p>
               )}
             </div>
           )}

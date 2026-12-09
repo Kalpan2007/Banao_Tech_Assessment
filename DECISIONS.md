@@ -551,3 +551,16 @@ unaffected. Model version 1.2.0.
   pays (+Rs 316).
 - **Friendly 422s** for missing fields, negative numbers, a bad Y/N value, bad dates, an unknown SKU, and blank
   form values.
+
+**Verifier round 1 (Steps 8-9): 8/8 PASS.** It checked a fresh clone with no Node and no data, and API =
+predictions.csv for all 2,252 test claims (exact). Fixed from its suggestions anyway:
+- **Reachable contradiction:** an inspected claim under Rs 2,000 was told "approved without inspection". The
+  auto-approval reason now checks `partner_inspected`. Regression test added.
+- **Demo hints promised reasons the model does not give:** removed "no photo, no inspection" from the hints. In
+  the model, "not inspected" and "no photo" roughly cancel out.
+- **Outlet-mix reason:** shown only for a clearly unusual mix (at least 2× typical and at least 3 points above it).
+  Small shares now show one decimal (1.4%, not 1%).
+- **Wording:** "all N of them in the 90 days up to 30 Jun 2026"; negative rupees shown as "−Rs 602".
+- **422 messages:** malformed JSON no longer shows a character position as the field name; an empty body gets a
+  clear message. The screen shows the field list once, with form labels.
+- 35 tests pass. frontend/dist was rebuilt.

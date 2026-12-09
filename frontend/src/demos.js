@@ -3,7 +3,7 @@
 export const DEMOS = [
   {
     label: 'Red flags',
-    hint: 'Costly claim, near the price of a new unit, many earlier claims, no photo, no inspection',
+    hint: 'Costly claim, close to the price of a new unit, from a customer with many earlier claims',
     claim: {
       claim_id: 'DEMO-CLAIM-1', submitted_at: '2026-08-14T11:20', partner_id: 'DEMO-01', sku: 'KH-RV-01',
       product_serial: 'KH-482913570', days_since_purchase: 356, claim_amount_inr: 16900, photo_attached: 'N',
@@ -22,7 +22,7 @@ export const DEMOS = [
   },
   {
     label: 'Borderline',
-    hint: 'Rs 1,995, just under the auto-approval limit, no photo, oddly typed serial',
+    hint: 'Rs 1,995, just under the auto-approval limit, oddly typed serial',
     claim: {
       claim_id: 'DEMO-CLAIM-3', submitted_at: '2026-08-14T11:30', partner_id: 'DEMO-03', sku: 'KH-AF-01',
       product_serial: 'KH-583920174', days_since_purchase: 200, claim_amount_inr: 1995, photo_attached: 'N',

@@ -128,3 +128,17 @@ def test_blank_form_values_get_friendly_messages(client):
     msgs = {e["field"]: e["message"] for e in r.json()["errors"]}
     assert msgs == {"submitted_at": "is required (a date and time)", "partner_id": "cannot be empty",
                     "claim_amount_inr": "is required (a number)"}
+
+
+def test_auto_approval_reason_respects_inspection(client):
+    # An inspected claim under Rs 2,000 must never be told it was "approved without inspection".
+    r = client.post("/score", json={**VALID, "claim_amount_inr": 1995, "partner_inspected": "Y"}).json()
+    texts = [x["text"] for x in r["reasons"]] + ([r["reason_in_favour"]["text"]] if r["reason_in_favour"] else [])
+    assert not any("without inspection" in t for t in texts)
+
+
+def test_malformed_json_and_empty_body_messages(client):
+    r = client.post("/score", content=b"{not json", headers={"Content-Type": "application/json"})
+    assert r.status_code == 422 and r.json()["errors"][0] == {"field": "", "message": "the request body is not valid JSON"}
+    r = client.post("/score")
+    assert r.status_code == 422 and "claim details are missing" in r.json()["detail"]
